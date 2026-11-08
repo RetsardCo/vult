@@ -74,6 +74,8 @@ abstract class BuildTask : DefaultTask() {
             val cargoArgs = mutableListOf("build", "--target", rustTargetTriple)
             if (release == true) {
                 cargoArgs.add("--release")
+                cargoArgs.add("--features")
+                cargoArgs.add("custom-protocol")
             }
             logger.lifecycle("[BuildTask] Running $cargoCmd ${cargoArgs.joinToString(" ")}...")
             try {
