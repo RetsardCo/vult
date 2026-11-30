@@ -222,7 +222,7 @@ export function initSettingsScreen({
           <img src="assets/logo.png" alt="Vult Logo" class="about-logo-img">
         </div>
         <div class="about-title">Vult</div>
-        <div class="about-version">Version 1.0.0 • Local-First Vault</div>
+        <div class="about-version">Version 1.1.0 • Local-First Vault</div>
         <div class="about-author">Developed by Kurados</div>
         <div class="about-desc">
           Protected by AES-256-GCM authenticated encryption and Argon2id key derivation. No analytics, no cloud telemetry.

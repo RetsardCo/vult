@@ -449,7 +449,7 @@ The vault file (`vault.vult`) is written as a structured binary container:
 ### 11.2 Running in Development
 ```powershell
 # Navigate to workspace
-cd "C:\Users\Kurados\.gemini\antigravity\scratch\vult"
+cd path/to/vult
 
 # Install frontend dependencies
 npm install
@@ -462,7 +462,7 @@ npm run dev
 Vult features an automated test suite verifying roundtrip encryption, tamper rejection, DPAPI integration, brute-force delays, and memory zeroization:
 
 ```powershell
-cd "C:\Users\Kurados\.gemini\antigravity\scratch\vult\src-tauri"
+cd path/to/vult/src-tauri
 cargo test
 ```
 
@@ -504,13 +504,14 @@ test result: ok. 24 passed; 0 failed; 0 ignored; finished in 1.20s
 To build a standalone production release `.exe` and MSI installer:
 
 ```powershell
-cd "C:\Users\Kurados\.gemini\antigravity\scratch\vult"
+cd path/to/vult
 npm run build
 ```
 
 The output artifacts will be placed in:
 - `src-tauri/target/release/vult.exe` (Standalone portable executable)
-- `src-tauri/target/release/bundle/msi/Vult_1.0.0_x64_en-US.msi` (Windows Installer)
+- `src-tauri/target/release/bundle/msi/Vult_1.1.0_x64_en-US.msi` (Windows MSI Installer)
+- `src-tauri/target/release/bundle/nsis/Vult_1.1.0_x64-setup.exe` (Windows NSIS Installer)
 
 ---
 
