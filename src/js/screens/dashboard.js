@@ -1,5 +1,14 @@
 import { invokeCommand, copySecret } from "../utils/tauri-bridge.js";
-import { CATEGORIES, getCategoryMeta, maskSecret } from "../utils/helpers.js";
+import { CATEGORIES, getCategoryMeta } from "../utils/helpers.js";
+import { getEntrySubtitle, getEntryPrimarySecret } from "../utils/category-utils.js";
+import {
+  maskEntryTitle,
+  maskEntrySubtitle,
+  maskSearchHeading,
+  maskCopyToast,
+  filterRecentEntries,
+  applyPrivacyToggleButtonState
+} from "../utils/privacy-shield.js";
 import { showToast } from "../components/toast.js";
 
 export function initDashboardScreen({
@@ -8,10 +17,12 @@ export function initDashboardScreen({
   onNavigateNew,
   onNavigateGenerator,
   onNavigateSettings,
-  onLockVault
+  onLockVault,
+  privacyShield = null
 }) {
   const container = document.getElementById("screen-dashboard");
   let allEntries = [];
+  let loadVersion = 0;
 
   container.innerHTML = `
     <header class="app-header">
@@ -22,6 +33,7 @@ export function initDashboardScreen({
         </div>
       </div>
       <div class="header-right">
+        <button id="dash-privacy-btn" class="btn-icon" type="button" aria-label="Enable Privacy Shield" aria-pressed="false" data-tooltip="Enable Privacy Shield"></button>
         <button id="dash-gen-btn" class="btn-icon" data-tooltip="Password Generator">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
@@ -58,7 +70,7 @@ export function initDashboardScreen({
 
       <div id="dash-categories-section">
         <div class="section-header">
-          <span class="section-title">Categories</span>
+          <span class="section-title">Vault Types</span>
         </div>
         <div class="category-grid" id="category-grid"></div>
       </div>
@@ -85,11 +97,29 @@ export function initDashboardScreen({
   const entriesListEl = container.querySelector("#entries-list");
   const sectionTitle = container.querySelector("#entries-section-title");
   const categoriesSection = container.querySelector("#dash-categories-section");
+  const privacyBtn = container.querySelector("#dash-privacy-btn");
+
+  const isShieldEnabled = () => Boolean(privacyShield && privacyShield.isEnabled());
+  applyPrivacyToggleButtonState(privacyBtn, isShieldEnabled());
+
+  if (privacyBtn) {
+    privacyBtn.onclick = () => {
+      if (privacyShield) privacyShield.toggle();
+    };
+  }
+  if (privacyShield) {
+    privacyShield.subscribe((enabled) => {
+      applyPrivacyToggleButtonState(privacyBtn, enabled);
+      if (container.classList.contains("active") || allEntries.length > 0) {
+        renderDashboard(searchInput.value.trim().toLowerCase());
+      }
+    });
+  }
 
   container.querySelector("#dash-gen-btn").onclick = onNavigateGenerator;
   container.querySelector("#dash-settings-btn").onclick = onNavigateSettings;
   container.querySelector("#dash-lock-btn").onclick = onLockVault;
-  container.querySelector("#dash-fab-btn").onclick = onNavigateNew;
+  container.querySelector("#dash-fab-btn").onclick = () => onNavigateNew();
 
   searchClear.onclick = () => {
     searchInput.value = "";
@@ -104,17 +134,32 @@ export function initDashboardScreen({
   };
 
   async function loadData() {
+    const token = ++loadVersion;
     try {
-      allEntries = await invokeCommand("get_entries");
+      const entries = await invokeCommand("get_entries");
+      if (token !== loadVersion) return;
+      allEntries = Array.isArray(entries) ? entries : [];
       renderDashboard(searchInput.value.trim().toLowerCase());
     } catch (e) {
+      if (token !== loadVersion) return;
       console.error("Failed to load entries:", e);
       showToast("Error loading vault entries", "error");
     }
   }
 
+  function clearData() {
+    loadVersion++;
+    allEntries = [];
+    searchInput.value = "";
+    searchClear.classList.remove("visible");
+    catGridEl.innerHTML = "";
+    entriesListEl.innerHTML = "";
+    sectionTitle.textContent = "Recent Entries";
+    categoriesSection.style.display = "block";
+  }
+
   function renderDashboard(query = "") {
-    // 1. Render Categories Grid with dynamic counts
+    // 1. Render Vault Types Grid with dynamic counts
     const catCounts = {};
     for (const key of Object.keys(CATEGORIES)) {
       catCounts[key] = 0;
@@ -129,43 +174,75 @@ export function initDashboardScreen({
       const count = catCounts[catKey] || 0;
       const tile = document.createElement("div");
       tile.className = "category-tile";
-      tile.innerHTML = `
-        <div class="category-tile-left">
-          <span class="category-tile-icon">${meta.icon}</span>
-          <span class="category-tile-name">${meta.label}</span>
-        </div>
-        <span class="badge ${count > 0 ? "badge-accent" : ""}">${count}</span>
-      `;
+      tile.dataset.entryType = catKey;
+
+      const left = document.createElement("div");
+      left.className = "category-tile-left";
+
+      const iconSpan = document.createElement("span");
+      iconSpan.className = "category-tile-icon";
+      iconSpan.textContent = meta.icon;
+
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "category-tile-name";
+      nameSpan.textContent = meta.label;
+
+      left.appendChild(iconSpan);
+      left.appendChild(nameSpan);
+
+      const badge = document.createElement("span");
+      badge.className = `badge ${count > 0 ? "badge-accent" : ""}`;
+      badge.textContent = String(count);
+
+      tile.appendChild(left);
+      tile.appendChild(badge);
       tile.onclick = () => onNavigateCategory(catKey);
       catGridEl.appendChild(tile);
     }
 
     // 2. Render Entries
+    const shieldOn = isShieldEnabled();
+    applyPrivacyToggleButtonState(privacyBtn, shieldOn);
+
     let filtered = allEntries;
     if (query) {
       categoriesSection.style.display = "none";
-      sectionTitle.textContent = `Search Results (${query})`;
+      sectionTitle.textContent = maskSearchHeading(query, shieldOn);
       filtered = allEntries.filter(e => {
         const titleMatch = (e.title || "").toLowerCase().includes(query);
         const tagsMatch = (e.tags || []).some(t => t.toLowerCase().includes(query));
         const notesMatch = (e.notes || "").toLowerCase().includes(query);
-        // check fields string representation
         const fieldsStr = JSON.stringify(e.fields || {}).toLowerCase();
         return titleMatch || tagsMatch || notesMatch || fieldsStr.includes(query);
       });
     } else {
       categoriesSection.style.display = "block";
       sectionTitle.textContent = "Recent Entries";
+      filtered = filterRecentEntries(allEntries);
     }
 
     entriesListEl.innerHTML = "";
     if (filtered.length === 0) {
-      entriesListEl.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-state-icon">📂</div>
-          <div class="empty-state-text">${query ? "No matching secrets found" : "No secrets stored yet. Tap + to add one!"}</div>
-        </div>
-      `;
+      const empty = document.createElement("div");
+      empty.className = "empty-state";
+
+      const emptyIcon = document.createElement("div");
+      emptyIcon.className = "empty-state-icon";
+      emptyIcon.textContent = "📂";
+
+      const emptyText = document.createElement("div");
+      emptyText.className = "empty-state-text";
+      if (query) {
+        emptyText.textContent = "No matching secrets found";
+      } else if (allEntries.length > 0) {
+        emptyText.textContent = "All entries are hidden from Recent Entries";
+      } else {
+        emptyText.textContent = "No secrets stored yet. Tap + to add one!";
+      }
+
+      empty.appendChild(emptyIcon);
+      empty.appendChild(emptyText);
+      entriesListEl.appendChild(empty);
       return;
     }
 
@@ -177,79 +254,66 @@ export function initDashboardScreen({
       const row = document.createElement("div");
       row.className = "entry-item";
 
-      // Subtitle detection based on category
-      let subtitle = "";
-      let primarySecretToCopy = null;
+      const subtitle = getEntrySubtitle(item);
+      const primarySecretToCopy = getEntryPrimarySecret(item);
+      const visibleTitle = maskEntryTitle(item.title, shieldOn);
+      const visibleSubtitle = maskEntrySubtitle(subtitle, meta.label, shieldOn);
 
-      if (item.fields) {
-        if (item.category === "login") {
-          subtitle = item.fields.username || item.fields.email || item.fields.url || "";
-          primarySecretToCopy = item.fields.password;
-        } else if (item.category === "api_key") {
-          subtitle = item.fields.service || item.fields.key_name || "";
-          primarySecretToCopy = item.fields.key_value;
-        } else if (item.category === "seed_phrase") {
-          const count = item.fields.words ? item.fields.words.length : 0;
-          subtitle = `${count} words mnemonic`;
-          primarySecretToCopy = (item.fields.words || []).join(" ");
-        } else if (item.category === "recovery_code") {
-          const codes = item.fields.codes || [];
-          const remaining = codes.filter(c => !c.used).length;
-          subtitle = `${remaining}/${codes.length} remaining`;
-          primarySecretToCopy = codes.filter(c => !c.used).map(c => c.code).join("\n");
-        } else if (item.category === "product_key") {
-          subtitle = item.fields.software || "";
-          primarySecretToCopy = item.fields.key_value;
-        } else if (item.category === "wifi_password") {
-          subtitle = item.fields.ssid || "";
-          primarySecretToCopy = item.fields.password;
-        } else if (item.category === "payment_card") {
-          subtitle = item.fields.cardholder || "";
-          primarySecretToCopy = item.fields.card_number;
-        } else if (item.category === "ssh_key") {
-          subtitle = item.fields.key_type || "";
-          primarySecretToCopy = item.fields.private_key;
-        } else {
-          subtitle = item.notes || "";
-        }
-      }
+      const left = document.createElement("div");
+      left.className = "entry-item-left";
 
-      row.innerHTML = `
-        <div class="entry-item-left">
-          <div class="entry-item-icon">${meta.icon}</div>
-          <div class="entry-item-info">
-            <div class="entry-item-title">${item.title}</div>
-            <div class="entry-item-sub">${subtitle || meta.label}</div>
-          </div>
-        </div>
-        <div class="entry-item-actions">
-          ${primarySecretToCopy ? `
-            <button class="btn-icon copy-quick-btn" data-tooltip="Copy to Clipboard">
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
-              </svg>
-            </button>
-          ` : ""}
-        </div>
-      `;
+      const iconDiv = document.createElement("div");
+      iconDiv.className = "entry-item-icon";
+      iconDiv.textContent = meta.icon;
 
-      row.querySelector(".entry-item-left").onclick = () => onNavigateDetail(item.id);
+      const infoDiv = document.createElement("div");
+      infoDiv.className = "entry-item-info";
 
-      const copyBtn = row.querySelector(".copy-quick-btn");
-      if (copyBtn && primarySecretToCopy) {
+      const titleDiv = document.createElement("div");
+      titleDiv.className = "entry-item-title";
+      titleDiv.textContent = visibleTitle;
+
+      const subDiv = document.createElement("div");
+      subDiv.className = "entry-item-sub";
+      subDiv.textContent = visibleSubtitle;
+
+      infoDiv.appendChild(titleDiv);
+      infoDiv.appendChild(subDiv);
+      left.appendChild(iconDiv);
+      left.appendChild(infoDiv);
+
+      const actionsDiv = document.createElement("div");
+      actionsDiv.className = "entry-item-actions";
+
+      if (primarySecretToCopy) {
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "btn-icon copy-quick-btn";
+        copyBtn.dataset.tooltip = "Copy to Clipboard";
+        copyBtn.setAttribute("aria-label", shieldOn ? "Copy secret to clipboard" : `Copy secret for ${item.title}`);
+        copyBtn.innerHTML = `
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+        `;
         copyBtn.onclick = async (ev) => {
           ev.stopPropagation();
-          await copySecret(primarySecretToCopy, item.title);
-          showToast(`Copied secret for ${item.title}`);
+          await copySecret(primarySecretToCopy, visibleTitle);
+          showToast(maskCopyToast(item.title, shieldOn));
         };
+        actionsDiv.appendChild(copyBtn);
       }
 
+      row.appendChild(left);
+      row.appendChild(actionsDiv);
+      left.onclick = () => onNavigateDetail(item.id);
       entriesListEl.appendChild(row);
     });
   }
 
   return {
-    loadData
+    loadData,
+    clearData
   };
 }

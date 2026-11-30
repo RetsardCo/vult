@@ -16,11 +16,44 @@
   margin-bottom: var(--space-xs);
 }
 
+.entry-meta-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.badge-category-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-pill);
+  color: var(--text-secondary);
+  cursor: pointer;
+  max-width: 180px;
+  font-family: inherit;
+  transition: all var(--duration-fast) var(--ease);
+}
+
+.badge-category-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.badge-category-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
 .entry-title-display {
   font-size: var(--font-size-xl);
   font-weight: 700;
   color: var(--text-primary);
   line-height: 1.2;
+  word-break: break-word;
 }
 
 /* Field Group */
@@ -244,5 +277,83 @@
   color: var(--accent-hover);
   border: 1px solid rgba(10, 132, 255, 0.35);
   animation: fadeIn var(--duration-fast) var(--ease);
+}
+
+.detail-privacy-card {
+  margin-top: 2px;
+}
+
+.detail-privacy-row,
+.form-privacy-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.form-privacy-toggle-row {
+  flex-direction: row;
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+}
+
+.form-privacy-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.detail-privacy-sub,
+.form-privacy-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-tertiary);
+  line-height: 1.35;
+}
+
+.privacy-curtain {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-lg);
+}
+
+.privacy-curtain-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  padding: 24px 18px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  max-width: 310px;
+}
+
+.privacy-curtain-icon {
+  color: var(--accent-hover);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.privacy-curtain-title {
+  font-size: var(--font-size-md);
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.privacy-curtain-desc {
+  font-size: var(--font-size-xs);
+  color: var(--text-secondary);
+  line-height: 1.4;
 }
 

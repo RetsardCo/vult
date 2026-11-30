@@ -375,8 +375,16 @@ All communication between WebView2 and the Rust core occurs over strongly typed 
 | `add_entry` | `{ entry: VaultEntry }` | `Result<String, String>` | Persists new secret entry. |
 | `update_entry` | `{ entry: VaultEntry }` | `Result<(), String>` | Updates existing secret entry. |
 | `delete_entry` | `{ id: String }` | `Result<(), String>` | Deletes an entry. |
-| `toggle_code_used` | `{ entry_id: String, code_index: usize }` | `Result<bool, String>` | Toggles used status on a 2FA backup code. |
-| `copy_to_clipboard` | `{ text: String, auto_clear_seconds: Option<u64> }` | `Result<(), String>` | Copies secret and schedules automatic wipe. |
+| `toggle_code_used` | `{ entry_id: String, code_index: usize, used: bool }` | `Result<(), String>` | Toggles used status on a 2FA backup code. |
+| `get_entry_type_overview` | `{ entry_type: String }` | `Result<EntryTypeOverview, String>` | Returns O(N) category counts and uncategorized count for a vault type without returning entry secrets. |
+| `get_entries_by_view` | `{ entry_type: String, view: String, category_id: Option<String> }` | `Result<Vec<VaultEntry>, String>` | Returns entries for `"all"`, `"uncategorized"`, or `"category"` within a vault type. |
+| `create_custom_category` | `{ entry_type: String, name: String, icon: Option<String> }` | `Result<CustomCategory, String>` | Creates a validated custom category scoped to one of the 10 V1 entry types. |
+| `rename_custom_category` | `{ category_id: String, new_name: String }` | `Result<CustomCategory, String>` | Renames a category while preserving ID, entry assignments, and entry timestamps. |
+| `update_custom_category_icon` | `{ category_id: String, icon: Option<String> }` | `Result<CustomCategory, String>` | Updates category icon against the controlled 20-icon Feather allowlist. |
+| `reorder_custom_categories` | `{ entry_type: String, ordered_category_ids: Vec<String> }` | `Result<Vec<CustomCategory>, String>` | Atomically reorders all categories for a vault type with a single encrypted save. |
+| `delete_custom_category` | `{ category_id: String }` | `Result<usize, String>` | Deletes only the category record and moves assigned entries to Uncategorized without modifying entry secrets or timestamps. |
+| `move_entries_to_category` | `{ entry_type: String, entry_ids: Vec<String>, target_category_id: Option<String> }` | `Result<usize, String>` | Atomically moves one or more entries within a vault type to a target category or Uncategorized, updating `modified_at`. |
+| `copy_to_clipboard` | `{ text: String, auto_clear_seconds: Option<u32> }` | `Result<(), String>` | Copies secret and schedules automatic wipe. |
 | `export_vault_encrypted` | None | `Result<String, String>` | Exports encrypted Base64 `.vult` backup container. |
 | `import_vault_data` | `{ payload: String, password: Option<String> }` | `Result<usize, String>` | Restores entries from an encrypted or JSON backup. |
 | `update_auth_settings` | `{ settings: AuthSettings, current_password: Option<String>, current_pin: Option<String>, new_password: Option<String>, new_pin: Option<String> }` | `Result<(), String>` | Updates auth mode, PIN, or password and re-encrypts vault. |
@@ -421,7 +429,13 @@ The vault file (`vault.vult`) is written as a structured binary container:
 ### Restoring a Backup
 1. Navigate to **Settings → Import Vault**.
 2. Select your `.vult` or `.json` file.
-3. If importing an encrypted container, Vult prompts for the backup's master password, decrypts the payload, and merges entries without overwriting your current auth mode or active credentials.
+3. If importing an encrypted container, Vult prompts for the backup's master password, decrypts the payload, sanitizes custom category metadata, and restores entries without overwriting your current auth mode or active credentials.
+
+### Custom Categories & Older V1 Compatibility Warning
+- Custom category definitions (`VaultData.custom_categories`) and entry assignments (`VaultEntry.custom_category_id`) are stored as additive optional JSON fields strictly inside the existing encrypted `VULT1` payload. No plaintext category database or sidecar file is created.
+- Existing V1 vaults without category fields open cleanly in this version; existing entries appear under **All Entries** and **Uncategorized**.
+- Encrypted `.vult` and JSON backups exported by this version preserve custom categories and entry assignments.
+- **Older-Version Downgrade Limitation**: Opening a categorized vault in an older V1 build that predates Custom Categories is **not** fully bidirectionally compatible. Older V1 builds may ignore the new optional JSON fields on read, and saving the vault with an older V1 version can discard `custom_categories` and `custom_category_id` metadata (while preserving your vault entries and secret values). Avoid saving categorized vaults with older V1 binaries if you wish to keep category organization intact.
 
 ---
 

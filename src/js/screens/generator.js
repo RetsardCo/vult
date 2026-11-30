@@ -188,8 +188,18 @@ export function initGeneratorScreen({
     generate();
   }
 
+  function clearData() {
+    currentPassword = "";
+    onSelectCallback = null;
+    pwdDisplay.textContent = "";
+    strengthLabel.textContent = "";
+    entropyFill.className = "gen-entropy-fill";
+    useBtn.style.display = "none";
+  }
+
   return {
     open,
-    generate
+    generate,
+    clearData
   };
 }

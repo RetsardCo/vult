@@ -77,6 +77,14 @@
   outline: none;
 }
 
+.settings-compat-note {
+  padding: 8px 14px 10px 14px;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-tertiary);
+  background: rgba(255, 255, 255, 0.02);
+}
+
 .about-box {
   background: var(--bg-card);
   border: 1px solid var(--border-subtle);

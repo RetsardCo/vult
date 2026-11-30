@@ -980,3 +980,9 @@
     max-width: 360px;
   }
 }
+
+.setup-pin-count {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-tertiary);
+}

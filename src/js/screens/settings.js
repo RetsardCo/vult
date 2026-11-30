@@ -6,7 +6,8 @@ export function initSettingsScreen({
   onBack,
   onVaultWiped,
   onLockVault,
-  onSettingsUpdated = null
+  onSettingsUpdated = null,
+  onVaultImported = null
 }) {
   const container = document.getElementById("screen-settings");
   let currentSettings = {};
@@ -104,6 +105,81 @@ export function initSettingsScreen({
       </div>
 
       <div class="settings-group">
+        <div class="section-title">Privacy Shield</div>
+        <div class="settings-card">
+          <div class="settings-row" data-tooltip="Automatically enable Privacy Shield masking whenever Vult loses focus">
+            <div class="settings-row-label">
+              <span class="settings-row-icon">🛡️</span>
+              <span>Auto-enable on focus loss</span>
+            </div>
+            <div class="settings-row-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-privacy-auto-blur-toggle">
+                <span class="slider-round"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-row" data-tooltip="Start with Privacy Shield enabled automatically after unlocking">
+            <div class="settings-row-label">
+              <span class="settings-row-icon">👁️</span>
+              <span>Start with Privacy Shield enabled</span>
+            </div>
+            <div class="settings-row-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-privacy-start-enabled-toggle">
+                <span class="slider-round"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group" id="set-tray-group">
+        <div class="section-title">System Tray (Desktop)</div>
+        <div class="settings-card">
+          <div class="settings-row" data-tooltip="Show Vult icon in the Windows notification area">
+            <div class="settings-row-label">
+              <span class="settings-row-icon">🖥️</span>
+              <span>Enable System Tray Icon</span>
+            </div>
+            <div class="settings-row-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-tray-enabled-toggle">
+                <span class="slider-round"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-row" data-tooltip="Lock and hide to the system tray instead of exiting when clicking Close">
+            <div class="settings-row-label">
+              <span class="settings-row-icon">📥</span>
+              <span>Close to Tray</span>
+            </div>
+            <div class="settings-row-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-tray-close-toggle">
+                <span class="slider-round"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="settings-row" data-tooltip="Start Vult minimized (or hidden to tray if tray icon is enabled)">
+            <div class="settings-row-label">
+              <span class="settings-row-icon">➖</span>
+              <span>Start Minimized</span>
+            </div>
+            <div class="settings-row-control">
+              <label class="toggle-switch">
+                <input type="checkbox" id="set-tray-minimized-toggle">
+                <span class="slider-round"></span>
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
         <div class="section-title">Vault Backup & Data</div>
         <div class="settings-card">
           <div class="settings-row clickable" id="set-export-row" data-tooltip="Export authenticated encrypted vault backup file (.vult)">
@@ -120,6 +196,10 @@ export function initSettingsScreen({
               <span>Import Vault Backup</span>
             </div>
             <div class="settings-row-control">→</div>
+          </div>
+
+          <div class="settings-compat-note" id="set-compat-note">
+            Backups preserve custom categories. Opening and saving a categorized vault in an older V1 build may discard category metadata while keeping your entries intact.
           </div>
         </div>
       </div>
@@ -156,6 +236,12 @@ export function initSettingsScreen({
   const winHelloToggle = container.querySelector("#set-win-hello-toggle");
   const autoLockSelect = container.querySelector("#set-autolock-select");
   const clipSelect = container.querySelector("#set-clipboard-select");
+  const privacyAutoBlurToggle = container.querySelector("#set-privacy-auto-blur-toggle");
+  const privacyStartEnabledToggle = container.querySelector("#set-privacy-start-enabled-toggle");
+  const trayGroup = container.querySelector("#set-tray-group");
+  const trayEnabledToggle = container.querySelector("#set-tray-enabled-toggle");
+  const trayCloseToggle = container.querySelector("#set-tray-close-toggle");
+  const trayMinimizedToggle = container.querySelector("#set-tray-minimized-toggle");
 
   backBtn.onclick = onBack;
 
@@ -166,11 +252,27 @@ export function initSettingsScreen({
       winHelloToggle.checked = !!currentSettings.windows_hello_enabled;
       autoLockSelect.value = String(currentSettings.auto_lock_minutes ?? 5);
       clipSelect.value = String(currentSettings.clipboard_clear_seconds ?? 30);
+      if (privacyAutoBlurToggle) {
+        privacyAutoBlurToggle.checked = !!currentSettings.privacy_auto_enable_on_blur;
+      }
+      if (privacyStartEnabledToggle) {
+        privacyStartEnabledToggle.checked = !!currentSettings.privacy_start_enabled;
+      }
+      if (trayEnabledToggle) {
+        trayEnabledToggle.checked = !!currentSettings.tray_enabled;
+      }
+      if (trayCloseToggle) {
+        trayCloseToggle.checked = !!currentSettings.tray_close_to_tray;
+      }
+      if (trayMinimizedToggle) {
+        trayMinimizedToggle.checked = !!currentSettings.tray_start_minimized;
+      }
 
-      // Hide Windows Hello setting row on Android
+      // Hide desktop-only settings rows on Android
       if (/android/i.test(navigator.userAgent)) {
         const helloRow = container.querySelector("#set-win-hello-row");
         if (helloRow) helloRow.style.display = "none";
+        if (trayGroup) trayGroup.style.display = "none";
       }
     } catch (e) {
       console.error("Failed to load settings:", e);
@@ -206,7 +308,18 @@ export function initSettingsScreen({
         ? (currentSettings.windows_hello_enabled ?? false)
         : winHelloToggle.checked,
       auto_lock_minutes: parseInt(autoLockSelect.value, 10),
-      clipboard_clear_seconds: parseInt(clipSelect.value, 10)
+      clipboard_clear_seconds: parseInt(clipSelect.value, 10),
+      privacy_auto_enable_on_blur: Boolean(privacyAutoBlurToggle?.checked),
+      privacy_start_enabled: Boolean(privacyStartEnabledToggle?.checked),
+      tray_enabled: /android/i.test(navigator.userAgent)
+        ? false
+        : Boolean(trayEnabledToggle?.checked),
+      tray_close_to_tray: /android/i.test(navigator.userAgent)
+        ? false
+        : Boolean(trayCloseToggle?.checked),
+      tray_start_minimized: /android/i.test(navigator.userAgent)
+        ? false
+        : Boolean(trayMinimizedToggle?.checked)
     };
     try {
       await invokeCommand("update_auth_settings", { settings: updated });
@@ -222,6 +335,11 @@ export function initSettingsScreen({
   winHelloToggle.onchange = saveUpdatedSettings;
   autoLockSelect.onchange = saveUpdatedSettings;
   clipSelect.onchange = saveUpdatedSettings;
+  if (privacyAutoBlurToggle) privacyAutoBlurToggle.onchange = saveUpdatedSettings;
+  if (privacyStartEnabledToggle) privacyStartEnabledToggle.onchange = saveUpdatedSettings;
+  if (trayEnabledToggle) trayEnabledToggle.onchange = saveUpdatedSettings;
+  if (trayCloseToggle) trayCloseToggle.onchange = saveUpdatedSettings;
+  if (trayMinimizedToggle) trayMinimizedToggle.onchange = saveUpdatedSettings;
 
   // Change PIN modal
   container.querySelector("#set-change-pin-row").onclick = async () => {
@@ -279,7 +397,7 @@ export function initSettingsScreen({
       const file = e.target.files[0];
       if (!file) return;
 
-      const isJson = file.name.endsWith(".json");
+      const isJson = file.name.toLowerCase().endsWith(".json");
       const reader = new FileReader();
 
       if (isJson) {
@@ -289,8 +407,9 @@ export function initSettingsScreen({
             await invokeCommand("import_vault_data", { data: rawData, password: null });
             showToast("JSON Vault imported successfully");
             loadSettings();
+            if (onVaultImported) onVaultImported();
           } catch (err) {
-            showToast(typeof err === "string" ? err : "Import failed", "error");
+            showToast(err?.message || (typeof err === "string" ? err : "Import failed"), "error");
           }
         };
         reader.readAsText(file);
@@ -308,11 +427,16 @@ export function initSettingsScreen({
             const result = await showBackupPasswordModal();
             if (!result || result.cancelled) return;
 
-            await invokeCommand("import_vault_data", { data: b64Data, password: result.password });
-            showToast("Encrypted backup imported successfully");
+            await invokeCommand("import_vault_data", {
+              data: b64Data,
+              password: result.password,
+              backupPin: result.backupPin ?? null
+            });
+            showToast("Encrypted backup imported. Local unlock credentials remain active.");
             loadSettings();
+            if (onVaultImported) onVaultImported();
           } catch (err) {
-            showToast(typeof err === "string" ? err : "Import failed", "error");
+            showToast(err?.message || (typeof err === "string" ? err : "Import failed"), "error");
           }
         };
         reader.readAsArrayBuffer(file);
@@ -340,7 +464,12 @@ export function initSettingsScreen({
     });
   };
 
+  function clearData() {
+    currentSettings = {};
+  }
+
   return {
-    loadSettings
+    loadSettings,
+    clearData
   };
 }

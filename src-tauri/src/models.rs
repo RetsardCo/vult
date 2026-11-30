@@ -20,6 +20,21 @@ pub struct AuthSettings {
 
     #[serde(default = "default_clipboard_clear")]
     pub clipboard_clear_seconds: u32,
+
+    #[serde(default)]
+    pub privacy_auto_enable_on_blur: bool,
+
+    #[serde(default)]
+    pub privacy_start_enabled: bool,
+
+    #[serde(default)]
+    pub tray_enabled: bool,
+
+    #[serde(default)]
+    pub tray_close_to_tray: bool,
+
+    #[serde(default)]
+    pub tray_start_minimized: bool,
 }
 
 fn default_auth_mode() -> String {
@@ -44,7 +59,58 @@ impl Default for AuthSettings {
             windows_hello_enabled: default_win_hello(),
             auto_lock_minutes: default_auto_lock(),
             clipboard_clear_seconds: default_clipboard_clear(),
+            privacy_auto_enable_on_blur: false,
+            privacy_start_enabled: false,
+            tray_enabled: false,
+            tray_close_to_tray: false,
+            tray_start_minimized: false,
         }
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCategory {
+    pub id: String,
+    pub entry_type: String,
+    pub name: String,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+
+    #[serde(default)]
+    pub sort_order: i32,
+
+    #[serde(default)]
+    pub created_at: String,
+
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl CustomCategory {
+    pub fn effective_icon(&self) -> &str {
+        self.icon
+            .as_deref()
+            .unwrap_or(crate::categories::DEFAULT_CATEGORY_ICON)
+    }
+}
+
+impl zeroize::Zeroize for CustomCategory {
+    fn zeroize(&mut self) {
+        self.id.zeroize();
+        self.entry_type.zeroize();
+        self.name.zeroize();
+        if let Some(ref mut icon) = self.icon {
+            icon.zeroize();
+        }
+        self.icon = None;
+        self.sort_order = 0;
+        self.created_at.zeroize();
+        self.updated_at.zeroize();
     }
 }
 
@@ -64,6 +130,16 @@ pub struct VaultEntry {
     #[serde(default)]
     pub favorite: bool,
 
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hide_from_recent: bool,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::categories::deserialize_category_id_defensive"
+    )]
+    pub custom_category_id: Option<String>,
+
     #[serde(default)]
     pub created_at: String,
 
@@ -72,6 +148,9 @@ pub struct VaultEntry {
 
     #[serde(default)]
     pub accessed_at: String,
+
+    #[serde(flatten, default)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +160,16 @@ pub struct VaultData {
     pub settings: AuthSettings,
     pub created_at: String,
     pub modified_at: String,
+
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::categories::deserialize_categories_defensive"
+    )]
+    pub custom_categories: Vec<CustomCategory>,
+
+    #[serde(flatten, default)]
+    pub extra_fields: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for VaultData {
@@ -92,6 +181,8 @@ impl Default for VaultData {
             settings: AuthSettings::default(),
             created_at: now.clone(),
             modified_at: now,
+            custom_categories: Vec::new(),
+            extra_fields: serde_json::Map::new(),
         }
     }
 }
@@ -104,10 +195,25 @@ impl zeroize::Zeroize for VaultEntry {
         if let Some(ref mut n) = self.notes {
             n.zeroize();
         }
+        self.notes = None;
         for tag in &mut self.tags {
             tag.zeroize();
         }
+        self.tags.clear();
+        if let Some(ref mut cid) = self.custom_category_id {
+            cid.zeroize();
+        }
+        self.custom_category_id = None;
+        self.favorite = false;
+        self.hide_from_recent = false;
+        self.created_at.zeroize();
+        self.modified_at.zeroize();
+        self.accessed_at.zeroize();
         zeroize_json_value(&mut self.fields);
+        for (_, val) in self.extra_fields.iter_mut() {
+            zeroize_json_value(val);
+        }
+        self.extra_fields.clear();
     }
 }
 
@@ -139,6 +245,14 @@ impl zeroize::Zeroize for VaultData {
             entry.zeroize();
         }
         self.entries.clear();
+        for cat in &mut self.custom_categories {
+            cat.zeroize();
+        }
+        self.custom_categories.clear();
+        for (_, val) in self.extra_fields.iter_mut() {
+            zeroize_json_value(val);
+        }
+        self.extra_fields.clear();
     }
 }
 
@@ -163,9 +277,12 @@ mod tests {
             notes: Some("Keep safe".to_string()),
             tags: vec!["2fa".to_string(), "discord".to_string()],
             favorite: true,
+            hide_from_recent: false,
+            custom_category_id: None,
             created_at: "2026-10-31T00:00:00Z".to_string(),
             modified_at: "2026-10-31T00:00:00Z".to_string(),
             accessed_at: "2026-10-31T00:00:00Z".to_string(),
+            extra_fields: serde_json::Map::new(),
         };
         vault.entries.push(entry);
 
@@ -191,9 +308,12 @@ mod tests {
             notes: Some("Confidential note".to_string()),
             tags: vec!["critical".to_string()],
             favorite: false,
+            hide_from_recent: false,
+            custom_category_id: None,
             created_at: "".to_string(),
             modified_at: "".to_string(),
             accessed_at: "".to_string(),
+            extra_fields: serde_json::Map::new(),
         };
         vault.entries.push(entry);
 

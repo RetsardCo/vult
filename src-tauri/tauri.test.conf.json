@@ -1,0 +1,22 @@
+{
+  "productName": "Vult",
+  "version": "1.0.1",
+  "identifier": "com.vult.app.test",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Vult",
+        "width": 400,
+        "height": 620,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": true,
+        "center": true,
+        "decorations": true,
+        "transparent": false,
+        "alwaysOnTop": false
+      }
+    ]
+  }
+}

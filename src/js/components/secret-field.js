@@ -13,10 +13,11 @@ export function renderSecretField({
   container.className = "field-card";
 
   let isRevealed = !maskedByDefault;
+  const safeValue = value === null || value === undefined ? "" : String(value);
 
   container.innerHTML = `
     <div class="field-card-header">
-      <span class="field-label">${label}</span>
+      <span class="field-label"></span>
       <div style="display:flex; gap:4px; align-items:center;">
         ${maskedByDefault ? `
           <button class="btn-icon reveal-btn" title="Toggle visibility">
@@ -37,21 +38,23 @@ export function renderSecretField({
       </div>
     </div>
     <div class="field-value-row">
-      <div class="field-value ${isMono ? "mono" : ""} ${maskedByDefault ? "masked" : ""}">
-        ${maskedByDefault ? "••••••••••••••••" : (value || "None")}
-      </div>
+      <div class="field-value ${isMono ? "mono" : ""} ${maskedByDefault ? "masked" : ""}"></div>
     </div>
   `;
 
+  const labelEl = container.querySelector(".field-label");
   const valueEl = container.querySelector(".field-value");
   const revealBtn = container.querySelector(".reveal-btn");
   const copyBtn = container.querySelector(".copy-btn");
+
+  labelEl.textContent = label ?? "";
+  valueEl.textContent = maskedByDefault ? "••••••••••••••••" : (safeValue || "None");
 
   if (revealBtn) {
     revealBtn.onclick = () => {
       isRevealed = !isRevealed;
       if (isRevealed) {
-        valueEl.textContent = value || "None";
+        valueEl.textContent = safeValue || "None";
         valueEl.classList.remove("masked");
         revealBtn.innerHTML = `
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -74,8 +77,8 @@ export function renderSecretField({
 
   if (copyBtn) {
     copyBtn.onclick = async () => {
-      if (!value) return;
-      await copySecret(value, label);
+      if (!safeValue) return;
+      await copySecret(safeValue, label);
       showToast(`${label} copied (auto-clears in 30s)`);
       if (onCopy) onCopy();
     };

@@ -6,18 +6,27 @@ import { initEntryFormScreen } from "./screens/entry-form.js";
 import { initGeneratorScreen } from "./screens/generator.js";
 import { initSettingsScreen } from "./screens/settings.js";
 import { initTooltipSystem } from "./components/tooltip.js";
-import { invokeCommand } from "./utils/tauri-bridge.js";
+import { closeAllModals } from "./components/modal.js";
+import { clearAllToasts } from "./components/toast.js";
+import { invokeCommand, listenEvent } from "./utils/tauri-bridge.js";
+import { createPrivacyShieldController } from "./utils/privacy-shield.js";
 
 class VultApp {
   constructor() {
     this.currentScreen = null;
+    this.previousScreen = null;
+    this.detailReturnScreen = "dashboard";
+    this.formReturnScreen = "dashboard";
     this.screens = {};
     this.autoLockTimer = null;
     this.autoLockMinutes = 5;
     this.lastActivity = Date.now();
+    this.privacyShield = null;
   }
 
   init() {
+    this.privacyShield = createPrivacyShieldController();
+
     // Collect screen elements
     this.screens = {
       lock: document.getElementById("screen-lock"),
@@ -35,16 +44,18 @@ class VultApp {
     });
 
     this.dashCtrl = initDashboardScreen({
-      onNavigateCategory: (catKey) => {
-        this.catCtrl.loadCategory(catKey);
+      onNavigateCategory: (entryType) => {
+        this.catCtrl.loadCategory(entryType);
         this.showScreen("category");
       },
       onNavigateDetail: (id) => {
+        this.detailReturnScreen = "dashboard";
         this.detailCtrl.loadEntry(id);
         this.showScreen("detail");
       },
-      onNavigateNew: (catKey) => {
-        this.formCtrl.setupNew(catKey);
+      onNavigateNew: (entryType = null) => {
+        this.formReturnScreen = "dashboard";
+        this.formCtrl.setupNew(entryType, null);
         this.showScreen("form");
       },
       onNavigateGenerator: () => {
@@ -55,40 +66,89 @@ class VultApp {
         this.settingsCtrl.loadSettings();
         this.showScreen("settings");
       },
-      onLockVault: () => this.lockVault()
+      onLockVault: () => this.lockVault(),
+      privacyShield: this.privacyShield
     });
 
     this.catCtrl = initCategoryScreen({
-      onBack: () => this.showScreen("dashboard"),
+      onBack: () => {
+        this.dashCtrl.loadData();
+        this.showScreen("dashboard");
+      },
       onNavigateDetail: (id) => {
+        this.detailReturnScreen = "category";
         this.detailCtrl.loadEntry(id);
         this.showScreen("detail");
       },
-      onNavigateNew: (catKey) => {
-        this.formCtrl.setupNew(catKey);
+      onNavigateNew: (entryType, preselectedCategoryId = null) => {
+        this.formReturnScreen = "category";
+        this.formCtrl.setupNew(entryType, preselectedCategoryId);
         this.showScreen("form");
-      }
+      },
+      onVaultMutated: () => {
+        this.dashCtrl.loadData();
+      },
+      privacyShield: this.privacyShield
     });
 
     this.detailCtrl = initEntryDetailScreen({
-      onBack: () => this.showScreen("dashboard"),
+      onBack: () => {
+        if (this.detailReturnScreen === "category") {
+          this.catCtrl.refreshCurrentView();
+          this.showScreen("category");
+        } else {
+          this.dashCtrl.loadData();
+          this.showScreen("dashboard");
+        }
+      },
       onNavigateEdit: (entry) => {
+        this.formReturnScreen = "detail";
         this.formCtrl.setupEdit(entry);
         this.showScreen("form");
       },
       onDeleted: () => {
         this.dashCtrl.loadData();
-        this.showScreen("dashboard");
-      }
+        if (this.detailReturnScreen === "category") {
+          this.catCtrl.refreshCurrentView();
+          this.showScreen("category");
+        } else {
+          this.showScreen("dashboard");
+        }
+      },
+      onEntryMoved: () => {
+        this.dashCtrl.loadData();
+        if (this.detailReturnScreen === "category") {
+          this.catCtrl.refreshCurrentView();
+        }
+      },
+      onEntryUpdated: () => {
+        this.dashCtrl.loadData();
+      },
+      privacyShield: this.privacyShield
     });
 
     this.formCtrl = initEntryFormScreen({
-      onBack: () => this.showScreen("dashboard"),
+      onBack: () => {
+        if (this.formReturnScreen === "category") {
+          this.catCtrl.refreshCurrentView();
+          this.showScreen("category");
+        } else if (this.formReturnScreen === "detail") {
+          this.showScreen("detail");
+        } else {
+          this.showScreen("dashboard");
+        }
+      },
       onSaved: (entryId) => {
         this.dashCtrl.loadData();
+        if (this.formReturnScreen === "category") {
+          this.catCtrl.refreshCurrentView();
+          this.detailReturnScreen = "category";
+        }
         if (entryId) {
           this.detailCtrl.loadEntry(entryId);
           this.showScreen("detail");
+        } else if (this.formReturnScreen === "category") {
+          this.showScreen("category");
         } else {
           this.showScreen("dashboard");
         }
@@ -96,7 +156,13 @@ class VultApp {
       onOpenGenerator: (cb) => {
         this.genCtrl.open(cb);
         this.showScreen("generator");
-      }
+      },
+      onCategoryCreated: () => {
+        if (this.catCtrl.getCurrentState().entryType) {
+          this.catCtrl.refreshCurrentView();
+        }
+      },
+      privacyShield: this.privacyShield
     });
 
     this.genCtrl = initGeneratorScreen({
@@ -104,8 +170,14 @@ class VultApp {
     });
 
     this.settingsCtrl = initSettingsScreen({
-      onBack: () => this.showScreen("dashboard"),
+      onBack: () => {
+        this.dashCtrl.loadData();
+        this.showScreen("dashboard");
+      },
       onVaultWiped: () => {
+        closeAllModals();
+        clearAllToasts();
+        this.clearVolatileScreens();
         this.showScreen("lock");
         this.lockCtrl.reset();
       },
@@ -114,11 +186,39 @@ class VultApp {
         if (newSettings && newSettings.auto_lock_minutes !== undefined) {
           this.autoLockMinutes = newSettings.auto_lock_minutes;
         }
+        if (newSettings && this.privacyShield) {
+          this.privacyShield.syncSettings(newSettings);
+        }
+      },
+      onVaultImported: () => {
+        // Refresh both dashboard and category controllers after import (Section 8.6)
+        if (this.detailCtrl) this.detailCtrl.clearData();
+        if (this.formCtrl) this.formCtrl.clearData();
+        this.dashCtrl.loadData();
+        if (this.catCtrl.getCurrentState().entryType) {
+          this.catCtrl.refreshCurrentView();
+        } else {
+          this.catCtrl.clearData();
+        }
       }
     });
 
     // Initialize floating long-hover tooltip system
     this.tooltipSystem = initTooltipSystem();
+    if (this.privacyShield) {
+      this.privacyShield.subscribe((enabled) => {
+        if (enabled && this.tooltipSystem) {
+          this.tooltipSystem.hide();
+        }
+      });
+    }
+
+    // Listen for desktop system tray lock requests
+    listenEvent("vult://lock-vault", () => {
+      if (this.currentScreen !== "lock") {
+        this.lockVault();
+      }
+    });
 
     // Start on lock screen
     this.showScreen("lock");
@@ -126,6 +226,22 @@ class VultApp {
 
     // Setup activity tracking for auto-lock
     this.setupActivityListeners();
+
+    // Expose hook for automated test harness inspection when needed
+    if (typeof window !== "undefined") {
+      window.__VULT_APP__ = this;
+    }
+  }
+
+  clearVolatileScreens() {
+    if (this.dashCtrl) this.dashCtrl.clearData();
+    if (this.catCtrl) this.catCtrl.clearData();
+    if (this.detailCtrl) this.detailCtrl.clearData();
+    if (this.formCtrl) this.formCtrl.clearData();
+    if (this.genCtrl) this.genCtrl.clearData();
+    if (this.settingsCtrl) this.settingsCtrl.clearData();
+    this.detailReturnScreen = "dashboard";
+    this.formReturnScreen = "dashboard";
   }
 
   showScreen(name) {
@@ -148,20 +264,38 @@ class VultApp {
   }
 
   async handleUnlock() {
+    let settings = null;
     try {
-      const settings = await invokeCommand("get_auth_settings");
+      settings = await invokeCommand("get_auth_settings");
       this.autoLockMinutes = settings.auto_lock_minutes ?? 5;
     } catch (_) {}
+    if (this.privacyShield) {
+      this.privacyShield.onUnlocked(settings);
+    }
     this.resetAutoLockTimer();
     this.dashCtrl.loadData();
     this.showScreen("dashboard");
   }
 
   async lockVault() {
+    // Immediately close all open modals/overlays, toasts, and clear volatile UI memory (Section 8.4)
+    closeAllModals();
+    clearAllToasts();
+    if (this.privacyShield) {
+      this.privacyShield.onLocked();
+    }
+    if (this.tooltipSystem) {
+      this.tooltipSystem.hide();
+    }
+    this.clearVolatileScreens();
+
     try {
       await invokeCommand("lock_vault");
     } catch (_) {}
-    if (this.autoLockTimer) clearInterval(this.autoLockTimer);
+    if (this.autoLockTimer) {
+      clearInterval(this.autoLockTimer);
+      this.autoLockTimer = null;
+    }
     this.showScreen("lock");
     this.lockCtrl.reset();
   }

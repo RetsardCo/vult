@@ -110,15 +110,29 @@ export function initLockScreen({ onUnlocked }) {
           </div>
 
           <div class="form-group" id="setup-pin-group">
-            <label class="form-label" for="setup-pin">Create PIN (4-8 digits)</label>
-            <input type="password" id="setup-pin" class="input-text input-mono" placeholder="e.g. 1234" maxlength="8" pattern="[0-9]*" inputmode="numeric">
+            <div style="display:flex; justify-content:space-between; align-items:center;">
+              <label class="form-label" for="setup-pin" style="margin-bottom:0;">Create PIN (4-8 digits)</label>
+              <span id="setup-pin-count" class="setup-pin-count">0 digits</span>
+            </div>
+            <div class="password-input-group" style="margin-top:4px;">
+              <input type="password" id="setup-pin" class="input-text input-mono" placeholder="e.g. 1234" maxlength="8" pattern="[0-9]*" inputmode="numeric" autocomplete="off">
+              <button class="password-toggle-btn" id="setup-pin-toggle" type="button" aria-label="Show PIN" data-tooltip="Show / Hide PIN"></button>
+            </div>
+          </div>
+
+          <div class="form-group" id="setup-pin-confirm-group">
+            <label class="form-label" for="setup-pin-confirm">Confirm PIN</label>
+            <div class="password-input-group">
+              <input type="password" id="setup-pin-confirm" class="input-text input-mono" placeholder="Re-enter PIN" maxlength="8" pattern="[0-9]*" inputmode="numeric" autocomplete="off">
+              <button class="password-toggle-btn" id="setup-pin-confirm-toggle" type="button" aria-label="Show Confirm PIN" data-tooltip="Show / Hide PIN"></button>
+            </div>
           </div>
 
           <div class="form-group" id="setup-password-group">
             <label class="form-label" for="setup-password">Master Password</label>
             <div class="password-input-group">
               <input type="password" id="setup-password" class="input-text" placeholder="Enter strong password">
-              <button class="password-toggle-btn" type="button" aria-label="Toggle password visibility" data-tooltip="Show / Hide Password"></button>
+              <button class="password-toggle-btn" id="setup-password-toggle" type="button" aria-label="Toggle password visibility" data-tooltip="Show / Hide Password"></button>
             </div>
           </div>
 
@@ -139,10 +153,14 @@ export function initLockScreen({ onUnlocked }) {
     let selectedMode = "pin_and_password";
     const modeOptions = container.querySelectorAll(".auth-mode-option");
     const pinGroup = container.querySelector("#setup-pin-group");
+    const pinConfirmGroup = container.querySelector("#setup-pin-confirm-group");
     const pwdGroup = container.querySelector("#setup-password-group");
     const confGroup = container.querySelector("#setup-confirm-group");
     const errorEl = container.querySelector("#setup-error");
     const submitBtn = container.querySelector("#setup-submit-btn");
+    const pinInput = container.querySelector("#setup-pin");
+    const pinConfirmInput = container.querySelector("#setup-pin-confirm");
+    const pinCountEl = container.querySelector("#setup-pin-count");
 
     modeOptions.forEach(opt => {
       opt.onclick = () => {
@@ -151,33 +169,58 @@ export function initLockScreen({ onUnlocked }) {
         selectedMode = opt.dataset.mode;
         if (selectedMode === "pin_only") {
           pinGroup.style.display = "block";
+          pinConfirmGroup.style.display = "block";
           pwdGroup.style.display = "none";
           confGroup.style.display = "none";
         } else if (selectedMode === "password_only") {
           pinGroup.style.display = "none";
+          pinConfirmGroup.style.display = "none";
           pwdGroup.style.display = "block";
           confGroup.style.display = "block";
         } else {
           pinGroup.style.display = "block";
+          pinConfirmGroup.style.display = "block";
           pwdGroup.style.display = "block";
           confGroup.style.display = "block";
         }
       };
     });
 
-    const toggleBtn = container.querySelector(".password-toggle-btn");
-    const pwdInput = container.querySelector("#setup-password");
-    wirePasswordToggle(toggleBtn, pwdInput);
+    wirePasswordToggle(container.querySelector("#setup-pin-toggle"), pinInput);
+    wirePasswordToggle(container.querySelector("#setup-pin-confirm-toggle"), pinConfirmInput);
+    wirePasswordToggle(container.querySelector("#setup-password-toggle"), container.querySelector("#setup-password"));
+
+    if (pinInput) {
+      pinInput.addEventListener("input", () => {
+        pinInput.value = pinInput.value.replace(/\D/g, "");
+        if (pinCountEl) {
+          const n = pinInput.value.length;
+          pinCountEl.textContent = `${n} ${n === 1 ? "digit" : "digits"}`;
+        }
+        errorEl.textContent = "";
+      });
+    }
+    if (pinConfirmInput) {
+      pinConfirmInput.addEventListener("input", () => {
+        pinConfirmInput.value = pinConfirmInput.value.replace(/\D/g, "");
+        errorEl.textContent = "";
+      });
+    }
 
     submitBtn.onclick = async () => {
       errorEl.textContent = "";
-      const pinVal = container.querySelector("#setup-pin")?.value.trim() || "";
+      const pinVal = pinInput?.value.trim() || "";
+      const pinConfirmVal = pinConfirmInput?.value.trim() || "";
       const pwdVal = container.querySelector("#setup-password")?.value || "";
       const confVal = container.querySelector("#setup-password-confirm")?.value || "";
 
       if (selectedMode !== "password_only") {
-        if (!pinVal || pinVal.length < 4 || !/^\d+$/.test(pinVal)) {
-          errorEl.textContent = "PIN must be between 4 and 8 digits.";
+        if (!pinVal || pinVal.length < 4 || pinVal.length > 8 || !/^\d+$/.test(pinVal)) {
+          errorEl.textContent = "PIN must be between 4 and 8 numeric digits.";
+          return;
+        }
+        if (pinVal !== pinConfirmVal) {
+          errorEl.textContent = "PINs do not match.";
           return;
         }
       }
@@ -930,7 +973,9 @@ export function initLockScreen({ onUnlocked }) {
     checkStatus,
     reset: () => {
       clearTransientPinState();
-      clearErrors();
+      container.querySelectorAll(".auth-error").forEach(el => {
+        el.textContent = "";
+      });
       checkStatus();
     }
   };

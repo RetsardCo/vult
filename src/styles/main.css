@@ -183,6 +183,15 @@ html, body {
   gap: var(--space-xs);
 }
 
+.header-right {
+  flex-shrink: 0;
+}
+
+.header-left-flex {
+  min-width: 0;
+  flex: 1;
+}
+
 .header-title {
   font-size: var(--font-size-md);
   font-weight: 600;
@@ -191,6 +200,28 @@ html, body {
   align-items: center;
   gap: var(--space-xs);
   letter-spacing: -0.2px;
+}
+
+.header-title-truncate {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.header-icon-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.header-text-ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .header-title .brand-icon {
@@ -245,6 +276,44 @@ html, body {
   width: 17px;
   height: 17px;
   fill: currentColor;
+}
+
+.btn-icon svg[fill="none"],
+.cat-svg-icon {
+  fill: none;
+  flex-shrink: 0;
+}
+
+.btn-icon-compact {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+}
+
+.btn-icon-compact svg {
+  width: 13px;
+  height: 13px;
+}
+
+.btn-icon:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.btn-icon.active-toggle {
+  background: rgba(10, 132, 255, 0.18);
+  color: var(--accent-hover);
+  border-color: rgba(10, 132, 255, 0.4);
+}
+
+.btn-xs {
+  padding: 2px 7px;
+  font-size: 11px;
+  border-radius: 6px;
+  font-weight: 600;
+  border: 1px solid transparent;
+  cursor: pointer;
 }
 
 /* Action Buttons */
@@ -349,6 +418,8 @@ html, body {
 
 .input-text, .input-select, .input-textarea {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   background: var(--bg-input);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -432,9 +503,10 @@ html, body {
 
 .modal-dialog {
   width: 100%;
-  max-width: 360px;
-  max-height: calc(100vh - 48px);
+  max-width: 344px;
+  max-height: calc(100vh - 40px);
   overflow-y: auto;
+  overflow-x: hidden;
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
@@ -442,6 +514,120 @@ html, body {
   box-shadow: var(--shadow-lg);
   transform: scale(0.95);
   transition: transform var(--duration-normal) var(--ease);
+}
+
+/* Custom Category Modals: Icon Picker & Move Destination */
+.icon-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.icon-picker-cell {
+  height: 36px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: all var(--duration-fast) var(--ease);
+}
+
+.icon-picker-cell:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.icon-picker-cell.selected {
+  background: rgba(10, 132, 255, 0.18);
+  border-color: var(--accent);
+  color: var(--accent-hover);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.move-dest-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+  margin-bottom: var(--space-sm);
+}
+
+.move-dest-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+  text-align: left;
+  transition: all var(--duration-fast) var(--ease);
+}
+
+.move-dest-option:hover {
+  background: var(--bg-card-hover);
+  border-color: var(--border);
+}
+
+.move-dest-option.selected {
+  background: rgba(10, 132, 255, 0.16);
+  border-color: var(--accent);
+}
+
+.move-dest-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.move-dest-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.move-dest-option.selected .move-dest-icon {
+  color: var(--accent-hover);
+}
+
+.move-dest-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+}
+
+.move-dest-right {
+  flex-shrink: 0;
+}
+
+.move-confirm-banner {
+  font-size: var(--font-size-xs);
+  color: var(--accent-hover);
+  background: rgba(10, 132, 255, 0.12);
+  border: 1px solid rgba(10, 132, 255, 0.3);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  margin-bottom: var(--space-sm);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .modal-overlay.active .modal-dialog {
@@ -452,12 +638,16 @@ html, body {
   font-size: var(--font-size-lg);
   font-weight: 600;
   margin-bottom: var(--space-xs);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .modal-description {
   font-size: var(--font-size-sm);
   color: var(--text-secondary);
   margin-bottom: var(--space-lg);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .modal-actions {
@@ -505,6 +695,8 @@ html, body {
   padding: 6px 10px;
   border-radius: var(--radius-sm);
   line-height: 1.4;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .modal-entropy-bar {
@@ -550,8 +742,10 @@ html, body {
   bottom: var(--space-md);
   left: 50%;
   transform: translateX(-50%);
+  max-width: calc(100% - 24px);
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: var(--space-xs);
   z-index: 200;
   pointer-events: none;
@@ -568,6 +762,9 @@ html, body {
   border-radius: var(--radius-full);
   font-size: var(--font-size-sm);
   font-weight: 500;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   display: flex;
   align-items: center;
   gap: var(--space-xs);

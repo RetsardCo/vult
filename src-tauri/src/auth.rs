@@ -1,29 +1,46 @@
+use crate::categories::{
+    compute_entry_type_overview, ensure_unique_category_name, parse_vault_data_defensive_raw,
+    sanitize_vault_categories, validate_category_icon, validate_category_name,
+    validate_entry_type, EntryTypeOverview, SanitizationReport,
+};
 use crate::crypto::CryptoEngine;
-use crate::models::{AuthSettings, VaultData, VaultEntry};
+use crate::models::{AuthSettings, CustomCategory, VaultData, VaultEntry};
 use crate::storage::StorageManager;
+#[cfg(test)]
+use crate::storage::StorageIdentity;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 #[cfg(target_os = "windows")]
 pub mod dpapi {
+    use crate::storage::StorageIdentity;
     use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
     };
 
-    /// Application-specific entropy for DPAPI to prevent same-user unprivileged third-party processes
-    /// from decrypting Vult tokens using default DPAPI calls.
-    const VULT_DPAPI_ENTROPY: &[u8] = b"vult.app.entropy.v1.7f8a9c2e-4b3d-4c89-8d76-5a6b7c8d9e0f";
-
+    #[inline(always)]
     pub fn protect(data: &[u8]) -> Result<Vec<u8>, String> {
+        protect_with_identity(data, StorageIdentity::compile_time_default())
+    }
+
+    #[inline(always)]
+    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+        unprotect_with_identity(data, StorageIdentity::compile_time_default())
+    }
+
+    #[inline(always)]
+    pub fn protect_with_identity(data: &[u8], identity: StorageIdentity) -> Result<Vec<u8>, String> {
+        let entropy = identity.dpapi_entropy();
         let data_in = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
         let entropy_blob = CRYPT_INTEGER_BLOB {
-            cbData: VULT_DPAPI_ENTROPY.len() as u32,
-            pbData: VULT_DPAPI_ENTROPY.as_ptr() as *mut u8,
+            cbData: entropy.len() as u32,
+            pbData: entropy.as_ptr() as *mut u8,
         };
         let mut data_out = CRYPT_INTEGER_BLOB::default();
 
@@ -46,19 +63,24 @@ pub mod dpapi {
         }
     }
 
-    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    #[inline(always)]
+    pub fn unprotect_with_identity(
+        data: &[u8],
+        identity: StorageIdentity,
+    ) -> Result<Vec<u8>, String> {
+        let entropy = identity.dpapi_entropy();
         let data_in = CRYPT_INTEGER_BLOB {
             cbData: data.len() as u32,
             pbData: data.as_ptr() as *mut u8,
         };
         let entropy_blob = CRYPT_INTEGER_BLOB {
-            cbData: VULT_DPAPI_ENTROPY.len() as u32,
-            pbData: VULT_DPAPI_ENTROPY.as_ptr() as *mut u8,
+            cbData: entropy.len() as u32,
+            pbData: entropy.as_ptr() as *mut u8,
         };
         let mut data_out = CRYPT_INTEGER_BLOB::default();
 
         unsafe {
-            // Primary path: decrypt using application-specific entropy
+            // Primary path: decrypt using build-identity-specific entropy
             let res = CryptUnprotectData(
                 &data_in,
                 None,
@@ -69,15 +91,26 @@ pub mod dpapi {
                 &mut data_out,
             );
 
-            if res.is_ok() {
-                let slice = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
-                let result = slice.to_vec();
-                std::ptr::write_bytes(data_out.pbData, 0, data_out.cbData as usize);
-                let _ = LocalFree(Some(HLOCAL(data_out.pbData as _)));
-                return Ok(result);
+            match res {
+                Ok(()) => {
+                    let slice = std::slice::from_raw_parts(data_out.pbData, data_out.cbData as usize);
+                    let result = slice.to_vec();
+                    std::ptr::write_bytes(data_out.pbData, 0, data_out.cbData as usize);
+                    let _ = LocalFree(Some(HLOCAL(data_out.pbData as _)));
+                    return Ok(result);
+                }
+                Err(primary_err) => {
+                    if !identity.allow_legacy_unentropied_dpapi_fallback() {
+                        return Err(format!(
+                            "DPAPI decryption failed (legacy unentropied fallback disabled for {}): {}",
+                            identity.app_name(),
+                            primary_err
+                        ));
+                    }
+                }
             }
 
-            // Fallback path: decrypt legacy token created without entropy
+            // Fallback path (Production only): decrypt legacy token created without entropy
             CryptUnprotectData(
                 &data_in,
                 None,
@@ -210,6 +243,13 @@ pub fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+pub fn validate_pin_format(pin: &str) -> Result<(), String> {
+    if pin.len() < 4 || pin.len() > 8 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("PIN must be 4 to 8 numeric digits.".to_string());
+    }
+    Ok(())
+}
+
 pub fn compute_legacy_effective_pass(auth_mode: &str, pin: Option<&str>, password: &str) -> String {
     match auth_mode {
         "pin_only" => pin.unwrap_or(password).to_string(),
@@ -288,6 +328,7 @@ struct AuthState {
     active_master_pwd: Option<String>,
     failed_attempts: u32,
     lockout_until: Option<Instant>,
+    last_sanitization_report: Option<SanitizationReport>,
 }
 
 impl Drop for AuthState {
@@ -304,6 +345,7 @@ impl Drop for AuthState {
         if let Some(mut master) = self.active_master_pwd.take() {
             master.zeroize();
         }
+        self.last_sanitization_report = None;
     }
 }
 
@@ -320,7 +362,70 @@ impl AuthManager {
                 active_master_pwd: None,
                 failed_attempts: 0,
                 lockout_until: None,
+                last_sanitization_report: None,
             }),
+        }
+    }
+
+    /// Return the structural sanitization diagnostics from the most recent unlock or import.
+    /// Contains no entry titles, secrets, or credentials.
+    pub fn last_sanitization_report(&self) -> Option<SanitizationReport> {
+        let state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return None;
+        }
+        state.last_sanitization_report.clone()
+    }
+
+    /// Transactional in-memory mutation + encrypted disk save with full rollback on failure.
+    /// Live `state.data` is only replaced after `storage.save_vault` succeeds.
+    fn mutate_and_persist<T, F>(
+        &self,
+        state: &mut AuthState,
+        mutate: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut VaultData) -> Result<T, String>,
+    {
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let mut active_pass = state
+            .active_password
+            .clone()
+            .ok_or_else(|| "No active password in memory".to_string())?;
+        let current_data = state
+            .data
+            .as_ref()
+            .ok_or_else(|| "No vault data loaded in memory".to_string())?;
+
+        let mut candidate = current_data.clone();
+        let result = match mutate(&mut candidate) {
+            Ok(v) => v,
+            Err(e) => {
+                candidate.zeroize();
+                active_pass.zeroize();
+                return Err(e);
+            }
+        };
+        candidate.modified_at = chrono::Utc::now().to_rfc3339();
+
+        let save_res = self
+            .storage
+            .save_vault(&candidate, &active_pass, &self.crypto);
+        active_pass.zeroize();
+
+        match save_res {
+            Ok(()) => {
+                if let Some(mut old_data) = state.data.replace(candidate) {
+                    old_data.zeroize();
+                }
+                Ok(result)
+            }
+            Err(e) => {
+                candidate.zeroize();
+                Err(format!("Failed to save vault: {}", e))
+            }
         }
     }
 
@@ -369,10 +474,40 @@ impl AuthManager {
     /// Setup first-run vault
     pub fn setup_vault(
         &self,
-        pin: Option<String>,
+        mut pin: Option<String>,
         mut password: String,
         auth_mode: String,
     ) -> Result<bool, String> {
+        if !matches!(
+            auth_mode.as_str(),
+            "pin_and_password" | "password_only" | "pin_only"
+        ) {
+            if let Some(ref mut p) = pin {
+                p.zeroize();
+            }
+            password.zeroize();
+            return Err(format!("Invalid authentication mode: {}", auth_mode));
+        }
+
+        if auth_mode != "password_only" {
+            let trimmed_pin = pin.as_deref().unwrap_or("");
+            if let Err(e) = validate_pin_format(trimmed_pin) {
+                if let Some(ref mut p) = pin {
+                    p.zeroize();
+                }
+                password.zeroize();
+                return Err(e);
+            }
+        }
+
+        if auth_mode != "pin_only" && password.is_empty() {
+            if let Some(ref mut p) = pin {
+                p.zeroize();
+            }
+            password.zeroize();
+            return Err("Master password cannot be empty.".to_string());
+        }
+
         let mut vault_data = VaultData::default();
         vault_data.settings.auth_mode = auth_mode.clone();
         vault_data.settings.pin_hash = None; // Never store plain PIN on disk!
@@ -389,6 +524,9 @@ impl AuthManager {
             .save_vault(&vault_data, effective_pass.as_bytes(), &self.crypto);
         if let Err(e) = save_res {
             effective_pass.zeroize();
+            if let Some(ref mut p) = pin {
+                p.zeroize();
+            }
             password.zeroize();
             return Err(format!("Failed to save vault: {}", e));
         }
@@ -428,9 +566,9 @@ impl AuthManager {
 
         let mut effective_pass = compute_effective_pass(&config.auth_mode, pin.as_deref(), &password);
 
-        // 2. Decrypt vault data
-        match self.storage.load_vault(effective_pass.as_bytes(), &self.crypto) {
-            Ok(mut data) => {
+        // 2. Decrypt vault data with defensive deserialization and sanitization
+        match self.storage.load_vault_with_diagnostics(effective_pass.as_bytes(), &self.crypto) {
+            Ok((mut data, report)) => {
                 // If legacy vault didn't have pin_length recorded in settings, self-heal now:
                 if data.settings.pin_length.is_none() && pin.is_some() && config.auth_mode != "password_only" {
                     data.settings.pin_length = pin.as_ref().map(|p| p.len());
@@ -446,6 +584,7 @@ impl AuthManager {
                 state.active_master_pwd = Some(password);
                 state.failed_attempts = 0;
                 state.lockout_until = None;
+                state.last_sanitization_report = Some(report);
                 drop(state);
 
                 if hello_enabled {
@@ -458,7 +597,7 @@ impl AuthManager {
                 // Backwards compatibility fallback for pin_and_password vaults created with legacy format "{password}:{pin}"
                 if config.auth_mode == "pin_and_password" {
                     let mut legacy_pass = compute_legacy_effective_pass(&config.auth_mode, pin.as_deref(), &password);
-                    if let Ok(mut data) = self.storage.load_vault(legacy_pass.as_bytes(), &self.crypto) {
+                    if let Ok((mut data, report)) = self.storage.load_vault_with_diagnostics(legacy_pass.as_bytes(), &self.crypto) {
                         legacy_pass.zeroize();
                         // Transparently upgrade to structured composite key on disk
                         if data.settings.pin_length.is_none() && pin.is_some() {
@@ -475,6 +614,7 @@ impl AuthManager {
                         state.active_master_pwd = Some(password);
                         state.failed_attempts = 0;
                         state.lockout_until = None;
+                        state.last_sanitization_report = Some(report);
                         drop(state);
 
                         if hello_enabled {
@@ -511,6 +651,7 @@ impl AuthManager {
         if let Some(mut master) = state.active_master_pwd.take() {
             master.zeroize();
         }
+        state.last_sanitization_report = None;
     }
 
     /// Check if vault is currently unlocked
@@ -527,7 +668,7 @@ impl AuthManager {
                 UserConsentVerificationResult, UserConsentVerifier,
             };
 
-            let msg = HSTRING::from("Authenticate to unlock your Vult vault");
+            let msg = HSTRING::from(self.storage.identity().hello_prompt());
             let op = UserConsentVerifier::RequestVerificationAsync(&msg)
                 .map_err(|e| format!("Windows Hello verification request failed: {}", e))?;
             let res = op.await.map_err(|e| format!("Windows Hello error: {}", e))?;
@@ -548,16 +689,17 @@ impl AuthManager {
     pub fn authenticate_windows_hello_token(&self) -> Result<bool, String> {
         #[cfg(target_os = "windows")]
         {
-            let token_path = self.storage.get_vault_path().with_extension("hello");
+            let token_path = self.storage.get_hello_token_path();
             if !token_path.exists() {
                 return Err("Windows Hello is not yet linked with a saved credential in this session. Unlock once with your Master Password.".to_string());
             }
 
             let encrypted_token = std::fs::read(&token_path)
                 .map_err(|e| format!("Failed to read Windows Hello token: {}", e))?;
-            
-            let mut decrypted_pwd_bytes = dpapi::unprotect(&encrypted_token)
-                .map_err(|e| format!("Failed to decrypt Windows Hello token via DPAPI: {}", e))?;
+
+            let mut decrypted_pwd_bytes =
+                dpapi::unprotect_with_identity(&encrypted_token, self.storage.identity())
+                    .map_err(|e| format!("Failed to decrypt Windows Hello token via DPAPI: {}", e))?;
 
             let config = self.storage.read_config().unwrap_or_default();
 
@@ -597,10 +739,12 @@ impl AuthManager {
 
             // Attempt to load vault with effective_pass
             let mut state = self.state.lock().unwrap();
-            let load_res = self.storage.load_vault(effective_pass.as_bytes(), &self.crypto);
+            let load_res = self
+                .storage
+                .load_vault_with_diagnostics(effective_pass.as_bytes(), &self.crypto);
 
             match load_res {
-                Ok(data) => {
+                Ok((data, report)) => {
                     let restored_pin = pin.clone().or_else(|| {
                         if config.auth_mode == "pin_only" {
                             Some(effective_pass.clone())
@@ -623,6 +767,7 @@ impl AuthManager {
                     state.failed_attempts = 0;
                     state.lockout_until = None;
                     state.data = Some(data);
+                    state.last_sanitization_report = Some(report);
                     drop(state);
 
                     // Transparently upgrade vault.hello to structured token with entropy
@@ -635,7 +780,10 @@ impl AuthManager {
                     if config.auth_mode == "pin_and_password" {
                         if let (Some(p), Some(m)) = (&pin, &master_pwd) {
                             let legacy_pass = compute_legacy_effective_pass(&config.auth_mode, Some(p), m);
-                            if let Ok(legacy_data) = self.storage.load_vault(legacy_pass.as_bytes(), &self.crypto) {
+                            if let Ok((legacy_data, report)) = self
+                                .storage
+                                .load_vault_with_diagnostics(legacy_pass.as_bytes(), &self.crypto)
+                            {
                                 let modern_pass = compute_effective_pass(&config.auth_mode, Some(p), m);
                                 let _ = self.storage.save_vault(&legacy_data, modern_pass.as_bytes(), &self.crypto);
 
@@ -646,6 +794,7 @@ impl AuthManager {
                                 state.failed_attempts = 0;
                                 state.lockout_until = None;
                                 state.data = Some(legacy_data);
+                                state.last_sanitization_report = Some(report);
                                 drop(state);
 
                                 let _ = self.save_windows_hello_token(true);
@@ -670,7 +819,7 @@ impl AuthManager {
 
     /// Save the active password for Windows Hello unlock (encrypted via DPAPI)
     pub fn save_windows_hello_token(&self, enabled: bool) -> Result<(), String> {
-        let token_path = self.storage.get_vault_path().with_extension("hello");
+        let token_path = self.storage.get_hello_token_path();
         if !enabled {
             if token_path.exists() {
                 let _ = std::fs::remove_file(token_path);
@@ -692,7 +841,8 @@ impl AuthManager {
                     .map_err(|e| format!("Failed to serialize token: {}", e))?;
                 payload.zeroize();
 
-                let encrypted_res = dpapi::protect(&json_bytes);
+                let encrypted_res =
+                    dpapi::protect_with_identity(&json_bytes, self.storage.identity());
                 json_bytes.zeroize();
                 let encrypted_bytes = encrypted_res?;
 
@@ -719,49 +869,64 @@ impl AuthManager {
         }
     }
 
-    /// Update auth settings
+    /// Update auth settings with transactional rollback on persistence failure
     pub fn update_auth_settings(&self, new_settings: AuthSettings) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if !state.is_unlocked {
             return Err("Vault must be unlocked to update settings".to_string());
         }
 
-        let old_mode = state.data.as_ref().map(|d| d.settings.auth_mode.clone()).unwrap_or_default();
+        let current_data = state
+            .data
+            .as_ref()
+            .ok_or_else(|| "No vault data loaded in memory".to_string())?;
+        let old_mode = current_data.settings.auth_mode.clone();
         let mode_changed = old_mode != new_settings.auth_mode;
 
-        let pin = state.active_pin.clone();
-        let master = state.active_master_pwd.clone().unwrap_or_default();
-
+        let mut pin = state.active_pin.clone();
+        let mut master = state.active_master_pwd.clone().unwrap_or_default();
         let active_pin_len = state.active_pin.as_ref().map(|p| p.len());
+
         let mut new_effective = if mode_changed {
             compute_effective_pass(&new_settings.auth_mode, pin.as_deref(), &master)
         } else {
             String::from_utf8(state.active_password.clone().unwrap_or_default()).unwrap_or_default()
         };
+        if let Some(ref mut p) = pin {
+            p.zeroize();
+        }
+        master.zeroize();
 
-        if let Some(ref mut data) = state.data {
-            let preserved_pin_len = data.settings.pin_length.or(active_pin_len);
-            data.settings = new_settings.clone();
-            if data.settings.pin_length.is_none() && new_settings.auth_mode != "password_only" {
-                data.settings.pin_length = preserved_pin_len;
-            } else if new_settings.auth_mode == "password_only" {
-                data.settings.pin_length = None;
-            }
-            data.settings.pin_hash = None; // Never store plain PIN on disk
-            data.modified_at = chrono::Utc::now().to_rfc3339();
-            let save_res = self.storage
-                .save_vault(data, new_effective.as_bytes(), &self.crypto);
-            if let Err(e) = save_res {
-                new_effective.zeroize();
-                return Err(format!("Failed to save updated settings: {}", e));
-            }
+        let mut candidate = current_data.clone();
+        let preserved_pin_len = candidate.settings.pin_length.or(active_pin_len);
+        candidate.settings = new_settings.clone();
+        if candidate.settings.pin_length.is_none() && new_settings.auth_mode != "password_only" {
+            candidate.settings.pin_length = preserved_pin_len;
+        } else if new_settings.auth_mode == "password_only" {
+            candidate.settings.pin_length = None;
+        }
+        candidate.settings.pin_hash = None; // Never store plain PIN on disk
+        candidate.modified_at = chrono::Utc::now().to_rfc3339();
 
-            if mode_changed {
-                if let Some(mut old_pwd) = state.active_password.take() {
-                    old_pwd.zeroize();
-                }
-                state.active_password = Some(new_effective.into_bytes());
+        let save_res = self
+            .storage
+            .save_vault(&candidate, new_effective.as_bytes(), &self.crypto);
+        if let Err(e) = save_res {
+            candidate.zeroize();
+            new_effective.zeroize();
+            return Err(format!("Failed to save updated settings: {}", e));
+        }
+
+        if let Some(mut old_data) = state.data.replace(candidate) {
+            old_data.zeroize();
+        }
+        if mode_changed {
+            if let Some(mut old_pwd) = state.active_password.take() {
+                old_pwd.zeroize();
             }
+            state.active_password = Some(new_effective.into_bytes());
+        } else {
+            new_effective.zeroize();
         }
 
         drop(state);
@@ -770,21 +935,28 @@ impl AuthManager {
         Ok(())
     }
 
-    /// Change PIN
+    /// Change PIN with transactional rollback on persistence failure
     pub fn change_pin(&self, mut new_pin: String) -> Result<(), String> {
+        if let Err(e) = validate_pin_format(&new_pin) {
+            new_pin.zeroize();
+            return Err(e);
+        }
         let mut state = self.state.lock().unwrap();
         if !state.is_unlocked {
             new_pin.zeroize();
             return Err("Vault must be unlocked to change PIN".to_string());
         }
 
-        let config = state
-            .data
-            .as_ref()
-            .map(|d| d.settings.clone())
-            .unwrap_or_default();
+        let current_data = match state.data.as_ref() {
+            Some(d) => d,
+            None => {
+                new_pin.zeroize();
+                return Err("No vault data loaded in memory".to_string());
+            }
+        };
+        let config = current_data.settings.clone();
 
-        let master = match state.active_master_pwd.clone() {
+        let mut master = match state.active_master_pwd.clone() {
             Some(m) if !m.is_empty() => m,
             _ if config.auth_mode == "pin_and_password" => {
                 new_pin.zeroize();
@@ -794,24 +966,32 @@ impl AuthManager {
         };
 
         let mut new_effective = compute_effective_pass(&config.auth_mode, Some(&new_pin), &master);
+        master.zeroize();
+        let mut candidate = current_data.clone();
+        candidate.settings.pin_length = Some(new_pin.len());
+        candidate.modified_at = chrono::Utc::now().to_rfc3339();
 
-        if let Some(ref mut data) = state.data {
-            data.settings.pin_length = Some(new_pin.len());
-            data.modified_at = chrono::Utc::now().to_rfc3339();
-            let save_res = self.storage
-                .save_vault(data, new_effective.as_bytes(), &self.crypto);
-            if let Err(e) = save_res {
-                new_pin.zeroize();
-                new_effective.zeroize();
-                return Err(format!("Failed to re-encrypt vault with new PIN: {}", e));
-            }
-
-            if let Some(mut old_pwd) = state.active_password.take() {
-                old_pwd.zeroize();
-            }
-            state.active_password = Some(new_effective.into_bytes());
-            state.active_pin = Some(new_pin);
+        let save_res = self
+            .storage
+            .save_vault(&candidate, new_effective.as_bytes(), &self.crypto);
+        if let Err(e) = save_res {
+            candidate.zeroize();
+            new_pin.zeroize();
+            new_effective.zeroize();
+            return Err(format!("Failed to re-encrypt vault with new PIN: {}", e));
         }
+
+        if let Some(mut old_data) = state.data.replace(candidate) {
+            old_data.zeroize();
+        }
+        if let Some(mut old_pwd) = state.active_password.take() {
+            old_pwd.zeroize();
+        }
+        if let Some(mut old_pin) = state.active_pin.take() {
+            old_pin.zeroize();
+        }
+        state.active_password = Some(new_effective.into_bytes());
+        state.active_pin = Some(new_pin);
 
         let hello_enabled = config.windows_hello_enabled;
         drop(state);
@@ -823,7 +1003,7 @@ impl AuthManager {
         Ok(())
     }
 
-    /// Change Master Password
+    /// Change Master Password with transactional rollback on persistence failure
     pub fn change_password(&self, mut new_password: String) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if !state.is_unlocked {
@@ -831,13 +1011,16 @@ impl AuthManager {
             return Err("Vault must be unlocked to change password".to_string());
         }
 
-        let config = state
-            .data
-            .as_ref()
-            .map(|d| d.settings.clone())
-            .unwrap_or_default();
+        let current_data = match state.data.as_ref() {
+            Some(d) => d,
+            None => {
+                new_password.zeroize();
+                return Err("No vault data loaded in memory".to_string());
+            }
+        };
+        let config = current_data.settings.clone();
 
-        let pin = match state.active_pin.clone() {
+        let mut pin = match state.active_pin.clone() {
             Some(p) if !p.is_empty() => Some(p),
             _ if config.auth_mode == "pin_and_password" => {
                 new_password.zeroize();
@@ -847,23 +1030,33 @@ impl AuthManager {
         };
 
         let mut new_effective = compute_effective_pass(&config.auth_mode, pin.as_deref(), &new_password);
-
-        if let Some(ref mut data) = state.data {
-            data.modified_at = chrono::Utc::now().to_rfc3339();
-            let save_res = self.storage
-                .save_vault(data, new_effective.as_bytes(), &self.crypto);
-            if let Err(e) = save_res {
-                new_password.zeroize();
-                new_effective.zeroize();
-                return Err(format!("Failed to re-encrypt vault with new password: {}", e));
-            }
-
-            if let Some(mut old_pwd) = state.active_password.take() {
-                old_pwd.zeroize();
-            }
-            state.active_password = Some(new_effective.into_bytes());
-            state.active_master_pwd = Some(new_password);
+        if let Some(ref mut p) = pin {
+            p.zeroize();
         }
+        let mut candidate = current_data.clone();
+        candidate.modified_at = chrono::Utc::now().to_rfc3339();
+
+        let save_res = self
+            .storage
+            .save_vault(&candidate, new_effective.as_bytes(), &self.crypto);
+        if let Err(e) = save_res {
+            candidate.zeroize();
+            new_password.zeroize();
+            new_effective.zeroize();
+            return Err(format!("Failed to re-encrypt vault with new password: {}", e));
+        }
+
+        if let Some(mut old_data) = state.data.replace(candidate) {
+            old_data.zeroize();
+        }
+        if let Some(mut old_pwd) = state.active_password.take() {
+            old_pwd.zeroize();
+        }
+        if let Some(mut old_master) = state.active_master_pwd.take() {
+            old_master.zeroize();
+        }
+        state.active_password = Some(new_effective.into_bytes());
+        state.active_master_pwd = Some(new_password);
 
         let hello_enabled = config.windows_hello_enabled;
         drop(state);
@@ -945,16 +1138,32 @@ impl AuthManager {
         }
     }
 
-    /// Add new entry
+    /// Add new entry with validation and transactional rollback
     pub fn add_entry(&self, mut entry: VaultEntry) -> Result<String, String> {
         let mut state = self.state.lock().unwrap();
         if !state.is_unlocked {
+            entry.zeroize();
             return Err("Vault is locked".to_string());
         }
 
         if entry.title.trim().is_empty() {
+            entry.zeroize();
             return Err("Entry title cannot be empty".to_string());
         }
+
+        let norm_entry_type = match validate_entry_type(&entry.category) {
+            Ok(et) => et,
+            Err(e) => {
+                entry.zeroize();
+                return Err(e);
+            }
+        };
+        entry.category = norm_entry_type.clone();
+        entry.custom_category_id = entry
+            .custom_category_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         if entry.id.is_empty() {
             entry.id = uuid::Uuid::new_v4().to_string();
@@ -964,123 +1173,602 @@ impl AuthManager {
         entry.modified_at = now.clone();
         entry.accessed_at = now;
 
-        let password = state
-            .active_password
-            .clone()
-            .ok_or_else(|| "No active password in memory".to_string())?;
-
         let entry_id = entry.id.clone();
-        let data = state.data.as_mut().ok_or_else(|| "No vault data loaded in memory".to_string())?;
-        data.entries.insert(0, entry);
-        data.modified_at = chrono::Utc::now().to_rfc3339();
-        if let Err(e) = self.storage.save_vault(data, &password, &self.crypto) {
-            data.entries.remove(0);
-            return Err(format!("Failed to save vault: {}", e));
-        }
 
-        Ok(entry_id)
+        self.mutate_and_persist(&mut state, |data| {
+            if let Some(ref cid) = entry.custom_category_id {
+                let valid = data.custom_categories.iter().any(|c| {
+                    c.id == *cid && c.entry_type.eq_ignore_ascii_case(&norm_entry_type)
+                });
+                if !valid {
+                    entry.zeroize();
+                    return Err("Selected category does not exist for this vault type".to_string());
+                }
+            }
+            data.entries.insert(0, entry);
+            Ok(entry_id)
+        })
     }
 
-    /// Update existing entry
-    pub fn update_entry(&self, entry: VaultEntry) -> Result<(), String> {
+    /// Update existing entry with validation, unknown field preservation, and transactional rollback
+    pub fn update_entry(&self, mut entry: VaultEntry) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         if !state.is_unlocked {
+            entry.zeroize();
             return Err("Vault is locked".to_string());
         }
 
         if entry.title.trim().is_empty() {
+            entry.zeroize();
             return Err("Entry title cannot be empty".to_string());
         }
 
-        let password = state
-            .active_password
-            .clone()
-            .ok_or_else(|| "No active password in memory".to_string())?;
+        let norm_entry_type = match validate_entry_type(&entry.category) {
+            Ok(et) => et,
+            Err(e) => {
+                entry.zeroize();
+                return Err(e);
+            }
+        };
+        entry.category = norm_entry_type.clone();
+        entry.custom_category_id = entry
+            .custom_category_id
+            .take()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        let data = state.data.as_mut().ok_or_else(|| "No vault data loaded in memory".to_string())?;
-        if let Some(existing) = data.entries.iter_mut().find(|e| e.id == entry.id) {
-            existing.category = entry.category;
-            existing.title = entry.title;
-            existing.fields = entry.fields;
-            existing.notes = entry.notes;
-            existing.tags = entry.tags;
-            existing.favorite = entry.favorite;
-            existing.modified_at = chrono::Utc::now().to_rfc3339();
-        } else {
-            return Err("Entry to update not found".to_string());
-        }
+        self.mutate_and_persist(&mut state, |data| {
+            if let Some(ref cid) = entry.custom_category_id {
+                let valid = data.custom_categories.iter().any(|c| {
+                    c.id == *cid && c.entry_type.eq_ignore_ascii_case(&norm_entry_type)
+                });
+                if !valid {
+                    entry.zeroize();
+                    return Err("Selected category does not exist for this vault type".to_string());
+                }
+            }
 
-        data.modified_at = chrono::Utc::now().to_rfc3339();
-        self.storage
-            .save_vault(data, &password, &self.crypto)
-            .map_err(|e| format!("Failed to save vault: {}", e))?;
-
-        Ok(())
+            if let Some(existing) = data.entries.iter_mut().find(|e| e.id == entry.id) {
+                let same_type = existing.category.eq_ignore_ascii_case(&entry.category);
+                existing.category = entry.category;
+                existing.title = entry.title;
+                // Preserve unknown JSON subfields inside `existing.fields` at the Rust boundary
+                if same_type {
+                    if let (
+                        serde_json::Value::Object(existing_map),
+                        serde_json::Value::Object(incoming_map),
+                    ) = (&mut existing.fields, &mut entry.fields)
+                    {
+                        for (k, v) in std::mem::take(incoming_map) {
+                            existing_map.insert(k, v);
+                        }
+                    } else {
+                        existing.fields = entry.fields;
+                    }
+                } else {
+                    existing.fields = entry.fields;
+                }
+                existing.notes = entry.notes;
+                existing.tags = entry.tags;
+                existing.favorite = entry.favorite;
+                existing.hide_from_recent = entry.hide_from_recent;
+                existing.custom_category_id = entry.custom_category_id;
+                for (k, v) in entry.extra_fields {
+                    existing.extra_fields.insert(k, v);
+                }
+                existing.modified_at = chrono::Utc::now().to_rfc3339();
+                Ok(())
+            } else {
+                entry.zeroize();
+                Err("Entry to update not found".to_string())
+            }
+        })
     }
 
-    /// Delete entry by ID
+    /// Toggle per-entry `hide_from_recent` privacy flag transactionally without exposing secrets.
+    pub fn set_entry_hide_from_recent(
+        &self,
+        id: &str,
+        hide_from_recent: bool,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        self.mutate_and_persist(&mut state, |data| {
+            if let Some(entry) = data.entries.iter_mut().find(|e| e.id == id) {
+                entry.hide_from_recent = hide_from_recent;
+                entry.modified_at = chrono::Utc::now().to_rfc3339();
+                Ok(())
+            } else {
+                Err("Entry not found".to_string())
+            }
+        })
+    }
+
+    /// Delete entry by ID with transactional rollback
     pub fn delete_entry(&self, id: &str) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        if !state.is_unlocked {
-            return Err("Vault is locked".to_string());
-        }
-
-        let password = state
-            .active_password
-            .clone()
-            .ok_or_else(|| "No active password in memory".to_string())?;
-
-        if let Some(ref mut data) = state.data {
+        self.mutate_and_persist(&mut state, |data| {
             let initial_len = data.entries.len();
             data.entries.retain(|e| e.id != id);
             if data.entries.len() == initial_len {
                 return Err("Entry not found to delete".to_string());
             }
-
-            data.modified_at = chrono::Utc::now().to_rfc3339();
-            self.storage
-                .save_vault(data, &password, &self.crypto)
-                .map_err(|e| format!("Failed to save vault: {}", e))?;
-        }
-
-        Ok(())
+            Ok(())
+        })
     }
 
-    /// Toggle backup code used status
+    /// Toggle backup code used status with transactional rollback
     pub fn toggle_code_used(&self, entry_id: &str, code_index: usize, used: bool) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
-        if !state.is_unlocked {
-            return Err("Vault is locked".to_string());
-        }
-
-        let password = state
-            .active_password
-            .clone()
-            .ok_or_else(|| "No active password in memory".to_string())?;
-
-        if let Some(ref mut data) = state.data {
+        self.mutate_and_persist(&mut state, |data| {
             if let Some(entry) = data.entries.iter_mut().find(|e| e.id == entry_id) {
                 if let Some(codes) = entry.fields.get_mut("codes").and_then(|c| c.as_array_mut()) {
                     if let Some(target_code) = codes.get_mut(code_index) {
                         target_code["used"] = serde_json::Value::Bool(used);
                         entry.modified_at = chrono::Utc::now().to_rfc3339();
+                        Ok(())
                     } else {
-                        return Err("Code index out of bounds".to_string());
+                        Err("Code index out of bounds".to_string())
                     }
                 } else {
-                    return Err("Entry does not contain backup codes".to_string());
+                    Err("Entry does not contain backup codes".to_string())
                 }
             } else {
-                return Err("Entry not found".to_string());
+                Err("Entry not found".to_string())
             }
+        })
+    }
 
-            data.modified_at = chrono::Utc::now().to_rfc3339();
-            self.storage
-                .save_vault(data, &password, &self.crypto)
-                .map_err(|e| format!("Failed to save vault: {}", e))?;
+    // =========================================================================
+    // CUSTOM CATEGORIES & ENTRY ORGANIZATION (V1)
+    // =========================================================================
+
+    /// Compute overview for a single entry type in O(N) without exposing entry secrets.
+    pub fn get_entry_type_overview(&self, entry_type: &str) -> Result<EntryTypeOverview, String> {
+        let state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let data = state
+            .data
+            .as_ref()
+            .ok_or_else(|| "No vault data loaded in memory".to_string())?;
+        compute_entry_type_overview(data, entry_type)
+    }
+
+    /// Fetch entries for a specific entry type and view ("all", "uncategorized", or "category").
+    pub fn get_entries_by_view(
+        &self,
+        entry_type: &str,
+        view: &str,
+        category_id: Option<&str>,
+    ) -> Result<Vec<VaultEntry>, String> {
+        let state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let norm_type = validate_entry_type(entry_type)?;
+        let norm_view = view.trim().to_lowercase();
+
+        let data = state
+            .data
+            .as_ref()
+            .ok_or_else(|| "No vault data loaded in memory".to_string())?;
+
+        match norm_view.as_str() {
+            "all" => Ok(data
+                .entries
+                .iter()
+                .filter(|e| e.category.eq_ignore_ascii_case(&norm_type))
+                .cloned()
+                .collect()),
+            "uncategorized" => {
+                let valid_ids: HashSet<&str> = data
+                    .custom_categories
+                    .iter()
+                    .filter(|c| c.entry_type.eq_ignore_ascii_case(&norm_type))
+                    .map(|c| c.id.as_str())
+                    .collect();
+
+                Ok(data
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.category.eq_ignore_ascii_case(&norm_type)
+                            && e.custom_category_id
+                                .as_deref()
+                                .is_none_or(|cid| !valid_ids.contains(cid))
+                    })
+                    .cloned()
+                    .collect())
+            }
+            "category" => {
+                let target_id = category_id
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Category ID is required for category view".to_string())?;
+
+                let cat_belongs = data.custom_categories.iter().any(|c| {
+                    c.id == target_id && c.entry_type.eq_ignore_ascii_case(&norm_type)
+                });
+                if !cat_belongs {
+                    return Err("Category not found for this vault type".to_string());
+                }
+
+                Ok(data
+                    .entries
+                    .iter()
+                    .filter(|e| {
+                        e.category.eq_ignore_ascii_case(&norm_type)
+                            && e.custom_category_id.as_deref() == Some(target_id)
+                    })
+                    .cloned()
+                    .collect())
+            }
+            _ => Err("Invalid view mode (expected 'all', 'uncategorized', or 'category')".to_string()),
+        }
+    }
+
+    /// Create a new custom category within an entry type.
+    /// Does not modify entry timestamps.
+    pub fn create_custom_category(
+        &self,
+        entry_type: &str,
+        name: &str,
+        icon: Option<&str>,
+    ) -> Result<CustomCategory, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let norm_type = validate_entry_type(entry_type)?;
+        let norm_name = validate_category_name(name)?;
+        let validated_icon = validate_category_icon(icon)?;
+
+        self.mutate_and_persist(&mut state, |data| {
+            ensure_unique_category_name(&data.custom_categories, &norm_type, &norm_name, None)?;
+
+            let next_order = data
+                .custom_categories
+                .iter()
+                .filter(|c| c.entry_type.eq_ignore_ascii_case(&norm_type))
+                .map(|c| c.sort_order)
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or(0);
+
+            let now = chrono::Utc::now().to_rfc3339();
+            let category = CustomCategory {
+                id: uuid::Uuid::new_v4().to_string(),
+                entry_type: norm_type.clone(),
+                name: norm_name,
+                icon: validated_icon,
+                sort_order: next_order,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+
+            data.custom_categories.push(category.clone());
+            Ok(category)
+        })
+    }
+
+    /// Rename an existing custom category while preserving its ID and entry timestamps.
+    pub fn rename_custom_category(
+        &self,
+        category_id: &str,
+        new_name: &str,
+    ) -> Result<CustomCategory, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let target_id = category_id.trim();
+        if target_id.is_empty() {
+            return Err("Category ID cannot be empty".to_string());
+        }
+        let norm_name = validate_category_name(new_name)?;
+
+        self.mutate_and_persist(&mut state, |data| {
+            let entry_type = data
+                .custom_categories
+                .iter()
+                .find(|c| c.id == target_id)
+                .map(|c| c.entry_type.clone())
+                .ok_or_else(|| "Category not found".to_string())?;
+
+            ensure_unique_category_name(
+                &data.custom_categories,
+                &entry_type,
+                &norm_name,
+                Some(target_id),
+            )?;
+
+            let cat = data
+                .custom_categories
+                .iter_mut()
+                .find(|c| c.id == target_id)
+                .ok_or_else(|| "Category not found".to_string())?;
+
+            cat.name = norm_name;
+            cat.updated_at = chrono::Utc::now().to_rfc3339();
+            Ok(cat.clone())
+        })
+    }
+
+    /// Update a custom category's icon from the controlled allowlist without modifying entries.
+    pub fn update_custom_category_icon(
+        &self,
+        category_id: &str,
+        icon: Option<&str>,
+    ) -> Result<CustomCategory, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let target_id = category_id.trim();
+        if target_id.is_empty() {
+            return Err("Category ID cannot be empty".to_string());
+        }
+        let validated_icon = validate_category_icon(icon)?;
+
+        self.mutate_and_persist(&mut state, |data| {
+            let cat = data
+                .custom_categories
+                .iter_mut()
+                .find(|c| c.id == target_id)
+                .ok_or_else(|| "Category not found".to_string())?;
+
+            cat.icon = validated_icon;
+            cat.updated_at = chrono::Utc::now().to_rfc3339();
+            Ok(cat.clone())
+        })
+    }
+
+    /// Atomically reorder all custom categories belonging to an entry type.
+    /// Does not modify entry timestamps. Persists once.
+    pub fn reorder_custom_categories(
+        &self,
+        entry_type: &str,
+        ordered_category_ids: Vec<String>,
+    ) -> Result<Vec<CustomCategory>, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let norm_type = validate_entry_type(entry_type)?;
+
+        // Avoid needless encrypted rewrite when there are no categories to reorder
+        if ordered_category_ids.is_empty() {
+            let has_existing = state
+                .data
+                .as_ref()
+                .map(|d| {
+                    d.custom_categories
+                        .iter()
+                        .any(|c| c.entry_type.eq_ignore_ascii_case(&norm_type))
+                })
+                .unwrap_or(false);
+            if !has_existing {
+                return Ok(Vec::new());
+            }
         }
 
-        Ok(())
+        self.mutate_and_persist(&mut state, |data| {
+            let existing_ids: HashSet<&str> = data
+                .custom_categories
+                .iter()
+                .filter(|c| c.entry_type.eq_ignore_ascii_case(&norm_type))
+                .map(|c| c.id.as_str())
+                .collect();
+
+            if ordered_category_ids.len() != existing_ids.len() {
+                return Err("Submitted category order must include all categories for this vault type".to_string());
+            }
+
+            let mut order_map: HashMap<&str, i32> = HashMap::with_capacity(ordered_category_ids.len());
+            for (idx, cid) in ordered_category_ids.iter().enumerate() {
+                if !existing_ids.contains(cid.as_str()) {
+                    return Err("Submitted category order contains unknown or foreign category IDs".to_string());
+                }
+                if order_map.insert(cid.as_str(), idx as i32).is_some() {
+                    return Err("Submitted category order contains duplicate category IDs".to_string());
+                }
+            }
+
+            let now = chrono::Utc::now().to_rfc3339();
+            for cat in &mut data.custom_categories {
+                if !cat.entry_type.eq_ignore_ascii_case(&norm_type) {
+                    continue;
+                }
+                let Some(&new_order) = order_map.get(cat.id.as_str()) else {
+                    continue;
+                };
+                if cat.sort_order != new_order {
+                    cat.sort_order = new_order;
+                    cat.updated_at = now.clone();
+                }
+            }
+
+            let mut reordered: Vec<CustomCategory> = data
+                .custom_categories
+                .iter()
+                .filter(|c| c.entry_type.eq_ignore_ascii_case(&norm_type))
+                .cloned()
+                .collect();
+            reordered.sort_by_key(|c| c.sort_order);
+            Ok(reordered)
+        })
+    }
+
+    /// Delete a custom category and move its assigned entries to Uncategorized.
+    /// Never deletes entries and preserves `entry.modified_at`.
+    pub fn delete_custom_category(&self, category_id: &str) -> Result<usize, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let target_id = category_id.trim();
+        if target_id.is_empty() {
+            return Err("Category ID cannot be empty".to_string());
+        }
+
+        self.mutate_and_persist(&mut state, |data| {
+            let pos = data
+                .custom_categories
+                .iter()
+                .position(|c| c.id == target_id)
+                .ok_or_else(|| "Category not found".to_string())?;
+
+            let removed = data.custom_categories.remove(pos);
+
+            // Re-normalize remaining sort orders for this entry type
+            let mut remaining: Vec<&mut CustomCategory> = data
+                .custom_categories
+                .iter_mut()
+                .filter(|c| c.entry_type.eq_ignore_ascii_case(&removed.entry_type))
+                .collect();
+            remaining.sort_by(|a, b| {
+                a.sort_order
+                    .cmp(&b.sort_order)
+                    .then_with(|| a.created_at.cmp(&b.created_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            for (idx, cat) in remaining.into_iter().enumerate() {
+                cat.sort_order = idx as i32;
+            }
+
+            // Move assigned entries to Uncategorized WITHOUT modifying entry.modified_at
+            let mut moved_to_uncategorized = 0usize;
+            for entry in &mut data.entries {
+                if entry.custom_category_id.as_deref() == Some(target_id) {
+                    entry.custom_category_id = None;
+                    moved_to_uncategorized += 1;
+                }
+            }
+
+            Ok(moved_to_uncategorized)
+        })
+    }
+
+    /// Move one or multiple entries to a target category (or `None` for Uncategorized).
+    /// Validates every entry and destination before mutating. Updates `modified_at` for moved entries.
+    /// Persists once atomically with rollback on failure.
+    pub fn move_entries_to_category(
+        &self,
+        entry_type: &str,
+        entry_ids: Vec<String>,
+        target_category_id: Option<String>,
+    ) -> Result<usize, String> {
+        let mut state = self.state.lock().unwrap();
+        if !state.is_unlocked {
+            return Err("Vault is locked".to_string());
+        }
+        let norm_type = validate_entry_type(entry_type)?;
+
+        if entry_ids.is_empty() {
+            return Err("At least one entry must be selected to move".to_string());
+        }
+
+        let mut unique_ids: HashSet<String> = HashSet::with_capacity(entry_ids.len());
+        for id in &entry_ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                return Err("Entry ID cannot be empty".to_string());
+            }
+            if !unique_ids.insert(trimmed.to_string()) {
+                return Err("Duplicate entry IDs in move request".to_string());
+            }
+        }
+
+        let normalized_target = target_category_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Pre-validate destination and all entries before cloning/persisting so no-op moves avoid needless disk I/O
+        let will_change = {
+            let data = state
+                .data
+                .as_ref()
+                .ok_or_else(|| "No vault data loaded in memory".to_string())?;
+
+            if let Some(ref dest_id) = normalized_target {
+                let valid_dest = data.custom_categories.iter().any(|c| {
+                    c.id == *dest_id && c.entry_type.eq_ignore_ascii_case(&norm_type)
+                });
+                if !valid_dest {
+                    return Err("Destination category not found for this vault type".to_string());
+                }
+            }
+
+            let mut found = 0usize;
+            let mut any_change = false;
+            for entry in &data.entries {
+                if unique_ids.contains(&entry.id) {
+                    if !entry.category.eq_ignore_ascii_case(&norm_type) {
+                        return Err(
+                            "Cannot move entries that belong to a different vault type".to_string()
+                        );
+                    }
+                    found += 1;
+                    if entry.custom_category_id != normalized_target {
+                        any_change = true;
+                    }
+                }
+            }
+            if found != unique_ids.len() {
+                return Err("One or more selected entries could not be found".to_string());
+            }
+            any_change
+        };
+
+        if !will_change {
+            return Ok(0);
+        }
+
+        self.mutate_and_persist(&mut state, |data| {
+            // Re-validate inside transaction boundary
+            if let Some(ref dest_id) = normalized_target {
+                let valid_dest = data.custom_categories.iter().any(|c| {
+                    c.id == *dest_id && c.entry_type.eq_ignore_ascii_case(&norm_type)
+                });
+                if !valid_dest {
+                    return Err("Destination category not found for this vault type".to_string());
+                }
+            }
+
+            let mut target_indices: Vec<usize> = Vec::with_capacity(unique_ids.len());
+            let mut found_ids: HashSet<&str> = HashSet::with_capacity(unique_ids.len());
+
+            for (idx, entry) in data.entries.iter().enumerate() {
+                if unique_ids.contains(&entry.id) {
+                    if !entry.category.eq_ignore_ascii_case(&norm_type) {
+                        return Err(
+                            "Cannot move entries that belong to a different vault type".to_string()
+                        );
+                    }
+                    found_ids.insert(entry.id.as_str());
+                    target_indices.push(idx);
+                }
+            }
+
+            if found_ids.len() != unique_ids.len() {
+                return Err("One or more selected entries could not be found".to_string());
+            }
+
+            // Apply mutation atomically
+            let now = chrono::Utc::now().to_rfc3339();
+            let mut changed_count = 0usize;
+            for idx in target_indices {
+                let entry = &mut data.entries[idx];
+                if entry.custom_category_id != normalized_target {
+                    entry.custom_category_id = normalized_target.clone();
+                    entry.modified_at = now.clone();
+                    changed_count += 1;
+                }
+            }
+
+            Ok(changed_count)
+        })
     }
 
     /// Export raw encrypted binary vault encoded as Base64 (.vult backup)
@@ -1111,53 +1799,145 @@ impl AuthManager {
         }
     }
 
-    /// Import vault backup (supports both encrypted .vult base64/binary and plain JSON)
+    /// Import vault backup (supports both encrypted .vult base64/binary and plain JSON).
+    /// Requires an unlocked vault BEFORE parsing or decrypting any input.
+    /// Runs authoritative category sanitization and preserves active auth settings.
     pub fn import_vault_data(&self, input: &str, password: Option<String>) -> Result<(), String> {
+        self.import_vault_data_with_pin(input, password, None)
+    }
+
+    /// Import vault backup with an optional backup PIN for backups encrypted under `pin_and_password`
+    /// or `pin_only` modes. Preserves the active local vault authentication settings and PIN.
+    pub fn import_vault_data_with_pin(
+        &self,
+        input: &str,
+        mut password: Option<String>,
+        mut backup_pin: Option<String>,
+    ) -> Result<(), String> {
+        let zeroize_opt = |opt: &mut Option<String>| {
+            if let Some(ref mut s) = *opt {
+                s.zeroize();
+            }
+            *opt = None;
+        };
+
+        // Security gate (Section 8.6): verify unlocked state BEFORE parsing or decrypting backup input
+        let mut active_pwd_fallback = {
+            let state = self.state.lock().unwrap();
+            if !state.is_unlocked {
+                zeroize_opt(&mut password);
+                zeroize_opt(&mut backup_pin);
+                return Err("Vault must be unlocked to import data".to_string());
+            }
+            state
+                .active_password
+                .as_deref()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+        };
+
+        let normalized_pin = backup_pin.take().and_then(|mut raw| {
+            let trimmed_pin = raw.trim().to_string();
+            raw.zeroize();
+            if trimmed_pin.is_empty() {
+                None
+            } else {
+                Some(trimmed_pin)
+            }
+        });
+        let mut clean_pin = normalized_pin;
+
         let trimmed = input.trim();
 
-        // 1. Try if JSON format
-        let mut imported: Option<VaultData> = if trimmed.starts_with('{') {
-            serde_json::from_str(trimmed).ok()
+        // 1. Try JSON format using defensive raw parser (sanitization runs once after entry ID normalization)
+        let mut parsed: Option<(VaultData, SanitizationReport)> = if trimmed.starts_with('{') {
+            parse_vault_data_defensive_raw(trimmed.as_bytes()).ok()
         } else {
             None
         };
 
         // 2. If not JSON, try binary VULT1 or base64 VULT1
-        if imported.is_none() {
+        if parsed.is_none() {
             let binary_bytes = if trimmed.as_bytes().starts_with(crate::crypto::MAGIC_BYTES) {
                 trimmed.as_bytes().to_vec()
             } else if let Ok(decoded) = base64_decode(trimmed) {
                 decoded
             } else {
+                zeroize_opt(&mut password);
+                zeroize_opt(&mut clean_pin);
+                zeroize_opt(&mut active_pwd_fallback);
                 return Err("Unsupported file format: expected valid Vult backup (.vult) or JSON format".to_string());
             };
 
             if !binary_bytes.starts_with(crate::crypto::MAGIC_BYTES) {
+                zeroize_opt(&mut password);
+                zeroize_opt(&mut clean_pin);
+                zeroize_opt(&mut active_pwd_fallback);
                 return Err("Invalid vault file: missing VULT1 magic header".to_string());
             }
 
-            let state = self.state.lock().unwrap();
-            let active_pwd = state.active_password.clone().map(|p| String::from_utf8_lossy(&p).to_string());
-            drop(state);
+            let mut candidates: Vec<String> = Vec::new();
+            match (password.take(), clean_pin.take()) {
+                (Some(pwd), Some(bp)) => {
+                    zeroize_opt(&mut active_pwd_fallback);
+                    if pwd.is_empty() {
+                        candidates.push(bp);
+                    } else {
+                        candidates.push(compute_effective_pass("pin_and_password", Some(&bp), &pwd));
+                        candidates.push(compute_legacy_effective_pass(
+                            "pin_and_password",
+                            Some(&bp),
+                            &pwd,
+                        ));
+                    }
+                }
+                (None, Some(bp)) => {
+                    zeroize_opt(&mut active_pwd_fallback);
+                    candidates.push(bp);
+                }
+                (Some(pwd), None) => {
+                    zeroize_opt(&mut active_pwd_fallback);
+                    candidates.push(pwd);
+                }
+                (None, None) => {
+                    if let Some(fb) = active_pwd_fallback.take() {
+                        candidates.push(fb);
+                    } else {
+                        return Err("Password is required to decrypt this backup file".to_string());
+                    }
+                }
+            }
 
-            let mut decrypt_pass = password
-                .or(active_pwd)
-                .ok_or_else(|| "Password is required to decrypt this backup file".to_string())?;
+            let mut decrypted: Option<Vec<u8>> = None;
+            for cand in &candidates {
+                if let Ok(pt) = self.crypto.decrypt_vault(cand.as_bytes(), &binary_bytes) {
+                    decrypted = Some(pt);
+                    break;
+                }
+            }
+            for cand in &mut candidates {
+                cand.zeroize();
+            }
+            candidates.clear();
 
-            let decrypt_res = self.crypto
-                .decrypt_vault(decrypt_pass.as_bytes(), &binary_bytes);
-            decrypt_pass.zeroize();
-            let mut plaintext = decrypt_res
-                .map_err(|e| format!("Failed to decrypt backup: {}", e))?;
+            let mut plaintext = decrypted.ok_or_else(|| {
+                "Failed to decrypt backup: invalid password or corrupted vault data".to_string()
+            })?;
 
-            let parse_res = serde_json::from_slice(&plaintext);
+            let parse_res = parse_vault_data_defensive_raw(&plaintext);
             plaintext.zeroize();
-            imported = Some(parse_res.map_err(|e| format!("Corrupted vault data in backup: {}", e))?);
+            let (vd, report) = parse_res
+                .map_err(|_| "Corrupted vault data in backup".to_string())?;
+            parsed = Some((vd, report));
+        } else {
+            zeroize_opt(&mut password);
+            zeroize_opt(&mut clean_pin);
+            zeroize_opt(&mut active_pwd_fallback);
         }
 
-        let mut vault_data = imported.ok_or_else(|| "Failed to parse imported vault data".to_string())?;
+        let (mut vault_data, mut report) = parsed
+            .ok_or_else(|| "Failed to parse imported vault data".to_string())?;
 
-        // Sanitize imported entries
+        // Sanitize imported entries (preserve existing valid IDs and timestamps)
         for entry in &mut vault_data.entries {
             if entry.id.is_empty() {
                 entry.id = uuid::Uuid::new_v4().to_string();
@@ -1173,28 +1953,44 @@ impl AuthManager {
             }
         }
 
+        // Run authoritative category sanitization once after entry ID normalization
+        let post_report = sanitize_vault_categories(&mut vault_data);
+        report.merge(post_report);
+
         let mut state = self.state.lock().unwrap();
         if !state.is_unlocked {
+            vault_data.zeroize();
             return Err("Vault must be unlocked to import data".to_string());
         }
 
-        let mut active_pass = state
-            .active_password
-            .clone()
-            .ok_or_else(|| "No active password in memory".to_string())?;
+        let mut active_pass = match state.active_password.clone() {
+            Some(p) => p,
+            None => {
+                vault_data.zeroize();
+                return Err("No active password in memory".to_string());
+            }
+        };
 
         // Preserve current active vault auth settings and pin_length when importing entries
         if let Some(ref current_data) = state.data {
             vault_data.settings = current_data.settings.clone();
         }
+        vault_data.modified_at = chrono::Utc::now().to_rfc3339();
 
-        // Save imported vault encrypted with current active vault key
-        let save_res = self.storage
+        // Save imported vault encrypted with current active vault key before replacing in-memory state
+        let save_res = self
+            .storage
             .save_vault(&vault_data, &active_pass, &self.crypto);
         active_pass.zeroize();
-        save_res.map_err(|e| format!("Failed to save imported vault: {}", e))?;
+        if let Err(e) = save_res {
+            vault_data.zeroize();
+            return Err(format!("Failed to save imported vault: {}", e));
+        }
 
-        state.data = Some(vault_data);
+        if let Some(mut old_data) = state.data.replace(vault_data) {
+            old_data.zeroize();
+        }
+        state.last_sanitization_report = Some(report);
         Ok(())
     }
 
@@ -1281,9 +2077,12 @@ mod tests {
                 notes: Some("My codes".to_string()),
                 tags: vec!["gaming".to_string()],
                 favorite: true,
+                hide_from_recent: false,
+                custom_category_id: None,
                 created_at: "".to_string(),
                 modified_at: "".to_string(),
                 accessed_at: "".to_string(),
+                extra_fields: serde_json::Map::new(),
             })
             .unwrap();
 
@@ -1352,9 +2151,12 @@ mod tests {
             notes: None,
             tags: vec![],
             favorite: false,
+            hide_from_recent: false,
+            custom_category_id: None,
             created_at: "".to_string(),
             modified_at: "".to_string(),
             accessed_at: "".to_string(),
+            extra_fields: serde_json::Map::new(),
         }).unwrap();
 
         // Export encrypted base64
@@ -1415,9 +2217,12 @@ mod tests {
                 notes: None,
                 tags: vec![],
                 favorite: false,
+                hide_from_recent: false,
+                custom_category_id: None,
                 created_at: "".to_string(),
                 modified_at: "".to_string(),
                 accessed_at: "".to_string(),
+                extra_fields: serde_json::Map::new(),
             }).unwrap();
         }
 
@@ -1663,7 +2468,7 @@ mod tests {
     fn test_dpapi_entropy_isolation_and_fallback() {
         let secret = b"SecretCredentialRequiringEntropyProtection";
 
-        // 1. Protect with Vult application entropy
+        // 1. Protect with Vult application entropy (compile-time active identity)
         let protected_with_entropy = dpapi::protect(secret).unwrap();
 
         // 2. Unprotect with Vult application entropy succeeds
@@ -1674,10 +2479,19 @@ mod tests {
         let res_no_entropy = dpapi::unprotect_without_entropy(&protected_with_entropy);
         assert!(res_no_entropy.is_err(), "Generic DPAPI unprotect without entropy must fail");
 
-        // 4. Fallback compatibility: tokens created previously without entropy can still be decrypted
+        // 4. Fallback compatibility: legacy unentropied tokens decrypt ONLY under Production identity
         let legacy_protected = dpapi::protect_without_entropy(secret).unwrap();
-        let fallback_decrypted = dpapi::unprotect(&legacy_protected).unwrap();
+        let fallback_decrypted =
+            dpapi::unprotect_with_identity(&legacy_protected, StorageIdentity::Production).unwrap();
         assert_eq!(fallback_decrypted, secret);
+
+        // 5. Test identity must NEVER fall back to unentropied legacy DPAPI tokens
+        let test_rejects_legacy =
+            dpapi::unprotect_with_identity(&legacy_protected, StorageIdentity::Test);
+        assert!(
+            test_rejects_legacy.is_err(),
+            "Test identity must disable legacy unentropied DPAPI fallback"
+        );
     }
 
     #[test]
@@ -1797,7 +2611,9 @@ mod tests {
     #[test]
     fn test_windows_hello_legacy_token_upgrade() {
         let temp_dir = env::temp_dir().join(format!("vult_hello_leg_{}", uuid::Uuid::new_v4()));
-        let storage = StorageManager::with_custom_dir(temp_dir.clone()).unwrap();
+        let storage =
+            StorageManager::with_identity_and_dir(StorageIdentity::Production, temp_dir.clone())
+                .unwrap();
         let crypto = CryptoEngine::fast_for_testing();
         let auth = AuthManager::new(storage, crypto);
 
@@ -1861,9 +2677,12 @@ mod tests {
             notes: None,
             tags: vec![],
             favorite: false,
+            hide_from_recent: false,
+            custom_category_id: None,
             created_at: "".to_string(),
             modified_at: "".to_string(),
             accessed_at: "".to_string(),
+            extra_fields: serde_json::Map::new(),
         };
         let err = auth.add_entry(empty_title_entry).unwrap_err();
         assert!(err.contains("title cannot be empty"));
@@ -1884,9 +2703,12 @@ mod tests {
             notes: Some("Personal account".to_string()),
             tags: vec!["google".to_string(), "2fa".to_string()],
             favorite: true,
+            hide_from_recent: false,
+            custom_category_id: None,
             created_at: "".to_string(),
             modified_at: "".to_string(),
             accessed_at: "".to_string(),
+            extra_fields: serde_json::Map::new(),
         };
         let new_id = auth.add_entry(valid_entry).unwrap();
         assert!(!new_id.is_empty());
@@ -1906,6 +2728,384 @@ mod tests {
         assert_eq!(refetched.title, "Updated Google Codes");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_dpapi_production_vs_test_cross_identity_isolation() {
+        assert_ne!(
+            StorageIdentity::Production.dpapi_entropy(),
+            StorageIdentity::Test.dpapi_entropy()
+        );
+
+        let prod_secret = b"ProductionVaultHelloSecret";
+        let test_secret = b"TestVaultHelloSecret";
+
+        let prod_blob =
+            dpapi::protect_with_identity(prod_secret, StorageIdentity::Production).unwrap();
+        let test_blob = dpapi::protect_with_identity(test_secret, StorageIdentity::Test).unwrap();
+
+        // Matching identities decrypt cleanly
+        assert_eq!(
+            dpapi::unprotect_with_identity(&prod_blob, StorageIdentity::Production).unwrap(),
+            prod_secret
+        );
+        assert_eq!(
+            dpapi::unprotect_with_identity(&test_blob, StorageIdentity::Test).unwrap(),
+            test_secret
+        );
+
+        // Cross-identity decryption must fail in both directions
+        assert!(dpapi::unprotect_with_identity(&prod_blob, StorageIdentity::Test).is_err());
+        assert!(dpapi::unprotect_with_identity(&test_blob, StorageIdentity::Production).is_err());
+
+        // Legacy unentropied token must be rejected under Test identity
+        let unentropied = dpapi::protect_without_entropy(prod_secret).unwrap();
+        assert!(dpapi::unprotect_with_identity(&unentropied, StorageIdentity::Production).is_ok());
+        assert!(dpapi::unprotect_with_identity(&unentropied, StorageIdentity::Test).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn test_windows_hello_test_and_production_token_isolation() {
+        let root = env::temp_dir().join(format!("vult_hello_iso_{}", uuid::Uuid::new_v4()));
+        let prod_dir = root.join("vult").join("Vult").join("data");
+        let test_dir = root.join("vult").join("Vult Test").join("data");
+
+        let prod_storage =
+            StorageManager::with_identity_and_dir(StorageIdentity::Production, prod_dir.clone())
+                .unwrap();
+        let prod_auth = AuthManager::new(prod_storage, CryptoEngine::fast_for_testing());
+        prod_auth
+            .setup_vault(None, "ProdMasterPassword1!".to_string(), "password_only".to_string())
+            .unwrap();
+        prod_auth.save_windows_hello_token(true).unwrap();
+        prod_auth.lock();
+        assert!(prod_auth.authenticate_windows_hello_token().is_ok());
+        prod_auth.lock();
+
+        let prod_hello_path = prod_auth.storage.get_hello_token_path();
+        let prod_hello_bytes_before = std::fs::read(&prod_hello_path).unwrap();
+
+        // Set up completely separate Test vault + Hello token in sibling dir
+        let test_storage =
+            StorageManager::with_identity_and_dir(StorageIdentity::Test, test_dir.clone())
+                .unwrap();
+        let test_auth = AuthManager::new(test_storage, CryptoEngine::fast_for_testing());
+        test_auth
+            .setup_vault(None, "TestMasterPassword2!".to_string(), "password_only".to_string())
+            .unwrap();
+        test_auth.save_windows_hello_token(true).unwrap();
+        test_auth.lock();
+
+        let test_hello_path = test_auth.storage.get_hello_token_path();
+        assert_ne!(prod_hello_path, test_hello_path);
+
+        // Test identity unlocks its own synthetic vault cleanly without touching production hello file
+        assert!(test_auth.authenticate_windows_hello_token().is_ok());
+        test_auth.lock();
+
+        // Production hello file remains untouched after Test token creation/unlock
+        assert_eq!(std::fs::read(&prod_hello_path).unwrap(), prod_hello_bytes_before);
+
+        // Even if a production vault.hello token were placed into a Test directory,
+        // Test DPAPI entropy must reject decrypting it.
+        let test_hello_backup = std::fs::read(&test_hello_path).unwrap();
+        std::fs::write(&test_hello_path, &prod_hello_bytes_before).unwrap();
+        let cross_res = test_auth.authenticate_windows_hello_token();
+        assert!(cross_res.is_err(), "Test build must fail to decrypt Production vault.hello");
+        assert!(!test_auth.is_unlocked());
+
+        // Restore Test hello token and confirm Test Hello still works and Prod file is still untouched
+        std::fs::write(&test_hello_path, &test_hello_backup).unwrap();
+        assert!(test_auth.authenticate_windows_hello_token().is_ok());
+        assert_eq!(std::fs::read(&prod_hello_path).unwrap(), prod_hello_bytes_before);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_pin_validation_enforces_4_to_8_numeric_digits() {
+        let temp_dir = env::temp_dir().join(format!("vult_pin_val_{}", uuid::Uuid::new_v4()));
+        let storage = StorageManager::with_custom_dir(temp_dir.clone()).unwrap();
+        let crypto = CryptoEngine::fast_for_testing();
+        let auth = AuthManager::new(storage, crypto);
+
+        // Reject too short, too long, and non-digit PINs at setup
+        assert!(auth.setup_vault(Some("123".to_string()), "Pass123!".to_string(), "pin_only".to_string()).is_err());
+        assert!(auth.setup_vault(Some("123456789".to_string()), "Pass123!".to_string(), "pin_only".to_string()).is_err());
+        assert!(auth.setup_vault(Some("12a4".to_string()), "Pass123!".to_string(), "pin_and_password".to_string()).is_err());
+
+        // Accept valid 4-digit PIN
+        auth.setup_vault(Some("1234".to_string()), "1234".to_string(), "pin_only".to_string()).unwrap();
+
+        // Reject invalid change_pin inputs and preserve original 1234 PIN
+        assert!(auth.change_pin("99".to_string()).is_err());
+        assert!(auth.change_pin("123456789".to_string()).is_err());
+        assert!(auth.change_pin("abcd".to_string()).is_err());
+        assert_eq!(auth.get_auth_settings().pin_length, Some(4));
+
+        // Accept valid 6-digit change_pin
+        auth.change_pin("654321".to_string()).unwrap();
+        assert_eq!(auth.get_auth_settings().pin_length, Some(6));
+        auth.lock();
+        assert!(auth.unlock(Some("654321".to_string()), "".to_string()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_pin_restore_incident_reproduction_and_safe_recovery() {
+        // Synthetic reproduction of the exact reported sequence:
+        // 1. User creates an original backup with PIN "1234"
+        let orig_dir = env::temp_dir().join(format!("vult_inc_orig_{}", uuid::Uuid::new_v4()));
+        let orig_auth = AuthManager::new(
+            StorageManager::with_custom_dir(orig_dir.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+        orig_auth
+            .setup_vault(Some("1234".to_string()), "1234".to_string(), "pin_only".to_string())
+            .unwrap();
+        orig_auth
+            .add_entry(VaultEntry {
+                id: "orig-1".to_string(),
+                category: "login".to_string(),
+                title: "Recovered Account".to_string(),
+                fields: serde_json::json!({ "username": "user@test", "password": "pw" }),
+                notes: None,
+                tags: vec![],
+                favorite: false,
+                hide_from_recent: false,
+                custom_category_id: None,
+                created_at: "".to_string(),
+                modified_at: "".to_string(),
+                accessed_at: "".to_string(),
+                extra_fields: serde_json::Map::new(),
+            })
+            .unwrap();
+        let backup_b64 = orig_auth.export_vault_encrypted().unwrap();
+
+        // 2. After wiping, a new vault is accidentally created with a 5-digit PIN (e.g. double-tap "12344")
+        let wiped_dir = env::temp_dir().join(format!("vult_inc_wiped_{}", uuid::Uuid::new_v4()));
+        let wiped_auth = AuthManager::new(
+            StorageManager::with_custom_dir(wiped_dir.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+        wiped_auth
+            .setup_vault(Some("12344".to_string()), "12344".to_string(), "pin_only".to_string())
+            .unwrap();
+
+        // Blank backup password falls back to active vault key ("12344") -> decryption FAILS!
+        assert!(wiped_auth.import_vault_data(&backup_b64, None).is_err());
+
+        // Entering "1234" explicitly decrypts the backup and restores entries,
+        // while preserving local active settings (auth_mode=pin_only, pin_length=5, key="12344").
+        wiped_auth
+            .import_vault_data(&backup_b64, Some("1234".to_string()))
+            .unwrap();
+        assert_eq!(wiped_auth.get_entries(None).unwrap().len(), 1);
+
+        // Lock -> config.json displays 5 PIN dots, and "1234" does NOT unlock this vault!
+        wiped_auth.lock();
+        let settings = wiped_auth.get_auth_settings();
+        assert_eq!(settings.pin_length, Some(5));
+        assert!(wiped_auth.unlock(Some("1234".to_string()), "".to_string()).is_err());
+        assert!(wiped_auth.unlock(Some("12344".to_string()), "".to_string()).is_ok());
+
+        // 3. Failed wrong-password restore leaves existing entries & settings completely intact
+        let before_entries = wiped_auth.get_entries(None).unwrap();
+        assert!(wiped_auth.import_vault_data(&backup_b64, Some("9999".to_string())).is_err());
+        assert_eq!(wiped_auth.get_entries(None).unwrap().len(), before_entries.len());
+        assert_eq!(wiped_auth.get_auth_settings().pin_length, Some(5));
+
+        // 4. Safe clean recovery into a new 4-digit vault preserves all entries with PIN "1234"
+        let clean_dir = env::temp_dir().join(format!("vult_inc_clean_{}", uuid::Uuid::new_v4()));
+        let clean_auth = AuthManager::new(
+            StorageManager::with_custom_dir(clean_dir.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+        clean_auth
+            .setup_vault(Some("1234".to_string()), "1234".to_string(), "pin_only".to_string())
+            .unwrap();
+        clean_auth
+            .import_vault_data(&backup_b64, Some("1234".to_string()))
+            .unwrap();
+        clean_auth.lock();
+        assert_eq!(clean_auth.get_auth_settings().pin_length, Some(4));
+        assert!(clean_auth.unlock(Some("1234".to_string()), "".to_string()).is_ok());
+        assert_eq!(clean_auth.get_entries(None).unwrap()[0].title, "Recovered Account");
+
+        let _ = std::fs::remove_dir_all(&orig_dir);
+        let _ = std::fs::remove_dir_all(&wiped_dir);
+        let _ = std::fs::remove_dir_all(&clean_dir);
+    }
+
+    #[test]
+    fn test_import_vault_with_backup_pin_for_dual_factor_backup() {
+        let src_dir = env::temp_dir().join(format!("vult_dual_src_{}", uuid::Uuid::new_v4()));
+        let src_auth = AuthManager::new(
+            StorageManager::with_custom_dir(src_dir.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+        src_auth
+            .setup_vault(
+                Some("2468".to_string()),
+                "BackupMaster!99".to_string(),
+                "pin_and_password".to_string(),
+            )
+            .unwrap();
+        src_auth
+            .add_entry(VaultEntry {
+                id: "dual-1".to_string(),
+                category: "secure_note".to_string(),
+                title: "Dual Factor Note".to_string(),
+                fields: serde_json::json!({ "title": "Dual Factor Note", "content": "secret" }),
+                notes: None,
+                tags: vec![],
+                favorite: false,
+                hide_from_recent: false,
+                custom_category_id: None,
+                created_at: "".to_string(),
+                modified_at: "".to_string(),
+                accessed_at: "".to_string(),
+                extra_fields: serde_json::Map::new(),
+            })
+            .unwrap();
+        let backup_b64 = src_auth.export_vault_encrypted().unwrap();
+
+        let dst_dir = env::temp_dir().join(format!("vult_dual_dst_{}", uuid::Uuid::new_v4()));
+        let dst_auth = AuthManager::new(
+            StorageManager::with_custom_dir(dst_dir.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+        dst_auth
+            .setup_vault(Some("1111".to_string()), "1111".to_string(), "pin_only".to_string())
+            .unwrap();
+
+        // Wrong backup PIN fails without modifying dst vault
+        assert!(dst_auth
+            .import_vault_data_with_pin(
+                &backup_b64,
+                Some("BackupMaster!99".to_string()),
+                Some("0000".to_string()),
+            )
+            .is_err());
+        assert_eq!(dst_auth.get_entries(None).unwrap().len(), 0);
+
+        // Correct backup password + backup PIN restores entries and preserves local PIN "1111"
+        dst_auth
+            .import_vault_data_with_pin(
+                &backup_b64,
+                Some("BackupMaster!99".to_string()),
+                Some("2468".to_string()),
+            )
+            .unwrap();
+        assert_eq!(dst_auth.get_entries(None).unwrap()[0].title, "Dual Factor Note");
+        dst_auth.lock();
+        assert_eq!(dst_auth.get_auth_settings().pin_length, Some(4));
+        assert!(dst_auth.unlock(Some("1111".to_string()), "".to_string()).is_ok());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn test_privacy_tray_settings_and_hide_from_recent_persistence_and_compat() {
+        let dir = env::temp_dir().join(format!("vult_priv_tray_{}", uuid::Uuid::new_v4()));
+        let auth = AuthManager::new(
+            StorageManager::with_custom_dir(dir.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+
+        // 1. Default settings have all privacy auto/start and tray flags OFF
+        auth.setup_vault(Some("1234".to_string()), "1234".to_string(), "pin_only".to_string())
+            .unwrap();
+        let def = auth.get_auth_settings();
+        assert!(!def.privacy_auto_enable_on_blur);
+        assert!(!def.privacy_start_enabled);
+        assert!(!def.tray_enabled);
+        assert!(!def.tray_close_to_tray);
+        assert!(!def.tray_start_minimized);
+
+        // 2. Persist updated privacy and tray settings across lock/unlock
+        let mut updated = def.clone();
+        updated.privacy_auto_enable_on_blur = true;
+        updated.privacy_start_enabled = true;
+        updated.tray_enabled = true;
+        updated.tray_close_to_tray = false;
+        updated.tray_start_minimized = true;
+        auth.update_auth_settings(updated).unwrap();
+
+        // 3. Add entries with hide_from_recent false and toggle via set_entry_hide_from_recent
+        let id = auth
+            .add_entry(VaultEntry {
+                id: "".to_string(),
+                category: "login".to_string(),
+                title: "Sensitive Bank".to_string(),
+                fields: serde_json::json!({ "username": "alice", "password": "secret" }),
+                notes: None,
+                tags: vec![],
+                favorite: false,
+                hide_from_recent: false,
+                custom_category_id: None,
+                created_at: "".to_string(),
+                modified_at: "".to_string(),
+                accessed_at: "".to_string(),
+                extra_fields: serde_json::Map::new(),
+            })
+            .unwrap();
+        auth.set_entry_hide_from_recent(&id, true).unwrap();
+        assert!(auth.get_entry(&id).unwrap().hide_from_recent);
+
+        // Lock & unlock -> settings & hide_from_recent persist intact
+        auth.lock();
+        let locked_cfg = auth.get_auth_settings();
+        assert!(locked_cfg.privacy_auto_enable_on_blur);
+        assert!(locked_cfg.privacy_start_enabled);
+        assert!(locked_cfg.tray_enabled);
+        assert!(!locked_cfg.tray_close_to_tray);
+        assert!(locked_cfg.tray_start_minimized);
+
+        auth.unlock(Some("1234".to_string()), "".to_string()).unwrap();
+        let reloaded = auth.get_entry(&id).unwrap();
+        assert!(reloaded.hide_from_recent);
+        assert_eq!(reloaded.title, "Sensitive Bank");
+
+        // 4. Encrypted & JSON export/import preserve hide_from_recent
+        let enc_b64 = auth.export_vault_encrypted().unwrap();
+        let plain_json = auth.export_vault_data().unwrap();
+
+        let dir2 = env::temp_dir().join(format!("vult_priv_imp_{}", uuid::Uuid::new_v4()));
+        let auth2 = AuthManager::new(
+            StorageManager::with_custom_dir(dir2.clone()).unwrap(),
+            CryptoEngine::fast_for_testing(),
+        );
+        auth2.setup_vault(None, "DestPass!123".to_string(), "password_only".to_string()).unwrap();
+        auth2.import_vault_data(&enc_b64, Some("1234".to_string())).unwrap();
+        assert!(auth2.get_entry(&id).unwrap().hide_from_recent);
+
+        auth2.import_vault_data(&plain_json, None).unwrap();
+        assert!(auth2.get_entry(&id).unwrap().hide_from_recent);
+
+        // 5. Legacy V1 JSON without hide_from_recent or new AuthSettings fields deserializes cleanly
+        let legacy_json = r#"{
+            "version": 1,
+            "entries": [{
+                "id": "legacy-1",
+                "category": "login",
+                "title": "Old Entry",
+                "fields": {"username": "u", "password": "p"}
+            }],
+            "settings": {"auth_mode": "pin_only", "pin_length": 4},
+            "created_at": "2025-01-01T00:00:00Z",
+            "modified_at": "2025-01-01T00:00:00Z"
+        }"#;
+        auth2.import_vault_data(legacy_json, None).unwrap();
+        let leg_entry = auth2.get_entry("legacy-1").unwrap();
+        assert!(!leg_entry.hide_from_recent);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }
 

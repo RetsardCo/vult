@@ -1,5 +1,6 @@
 use crate::auth::AuthManager;
-use crate::models::{AuthSettings, VaultEntry};
+use crate::categories::EntryTypeOverview;
+use crate::models::{AuthSettings, CustomCategory, VaultEntry};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, State};
@@ -49,10 +50,50 @@ pub async fn get_auth_settings(auth: State<'_, Arc<AuthManager>>) -> Result<Auth
 
 #[tauri::command]
 pub async fn update_auth_settings(
+    app: AppHandle,
     auth: State<'_, Arc<AuthManager>>,
     settings: AuthSettings,
 ) -> Result<(), String> {
-    auth.update_auth_settings(settings)
+    auth.update_auth_settings(settings.clone())?;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let cfg = crate::tray::TrayConfig::from_auth_settings(&settings);
+        let app_for_main = app.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.run_on_main_thread(move || {
+            let res = crate::tray::apply_tray_settings(&app_for_main, cfg);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Failed to schedule tray update on main thread: {}", e))?;
+        rx.recv()
+            .map_err(|e| format!("Failed to receive tray update result: {}", e))??;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = &app;
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tauri::command]
+pub async fn get_tray_status(
+    ctrl: State<'_, Arc<crate::tray::TrayController>>,
+) -> Result<crate::tray::TrayStatus, String> {
+    Ok(ctrl.status())
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[tauri::command]
+pub async fn get_tray_status() -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({
+        "enabled": false,
+        "close_to_tray": false,
+        "start_minimized": false,
+        "tray_active": false,
+        "tooltip": "Vult",
+        "menu_labels": []
+    }))
 }
 
 #[tauri::command]
@@ -120,6 +161,15 @@ pub async fn delete_entry(
 }
 
 #[tauri::command]
+pub async fn set_entry_hide_from_recent(
+    auth: State<'_, Arc<AuthManager>>,
+    id: String,
+    hide_from_recent: bool,
+) -> Result<(), String> {
+    auth.set_entry_hide_from_recent(&id, hide_from_recent)
+}
+
+#[tauri::command]
 pub async fn toggle_code_used(
     auth: State<'_, Arc<AuthManager>>,
     entry_id: String,
@@ -127,6 +177,79 @@ pub async fn toggle_code_used(
     used: bool,
 ) -> Result<(), String> {
     auth.toggle_code_used(&entry_id, code_index, used)
+}
+
+#[tauri::command]
+pub async fn get_entry_type_overview(
+    auth: State<'_, Arc<AuthManager>>,
+    entry_type: String,
+) -> Result<EntryTypeOverview, String> {
+    auth.get_entry_type_overview(&entry_type)
+}
+
+#[tauri::command]
+pub async fn get_entries_by_view(
+    auth: State<'_, Arc<AuthManager>>,
+    entry_type: String,
+    view: String,
+    category_id: Option<String>,
+) -> Result<Vec<VaultEntry>, String> {
+    auth.get_entries_by_view(&entry_type, &view, category_id.as_deref())
+}
+
+#[tauri::command]
+pub async fn create_custom_category(
+    auth: State<'_, Arc<AuthManager>>,
+    entry_type: String,
+    name: String,
+    icon: Option<String>,
+) -> Result<CustomCategory, String> {
+    auth.create_custom_category(&entry_type, &name, icon.as_deref())
+}
+
+#[tauri::command]
+pub async fn rename_custom_category(
+    auth: State<'_, Arc<AuthManager>>,
+    category_id: String,
+    new_name: String,
+) -> Result<CustomCategory, String> {
+    auth.rename_custom_category(&category_id, &new_name)
+}
+
+#[tauri::command]
+pub async fn update_custom_category_icon(
+    auth: State<'_, Arc<AuthManager>>,
+    category_id: String,
+    icon: Option<String>,
+) -> Result<CustomCategory, String> {
+    auth.update_custom_category_icon(&category_id, icon.as_deref())
+}
+
+#[tauri::command]
+pub async fn reorder_custom_categories(
+    auth: State<'_, Arc<AuthManager>>,
+    entry_type: String,
+    ordered_category_ids: Vec<String>,
+) -> Result<Vec<CustomCategory>, String> {
+    auth.reorder_custom_categories(&entry_type, ordered_category_ids)
+}
+
+#[tauri::command]
+pub async fn delete_custom_category(
+    auth: State<'_, Arc<AuthManager>>,
+    category_id: String,
+) -> Result<usize, String> {
+    auth.delete_custom_category(&category_id)
+}
+
+#[tauri::command]
+pub async fn move_entries_to_category(
+    auth: State<'_, Arc<AuthManager>>,
+    entry_type: String,
+    entry_ids: Vec<String>,
+    target_category_id: Option<String>,
+) -> Result<usize, String> {
+    auth.move_entries_to_category(&entry_type, entry_ids, target_category_id)
 }
 
 #[tauri::command]
@@ -201,8 +324,9 @@ pub async fn import_vault_data(
     auth: State<'_, Arc<AuthManager>>,
     data: String,
     password: Option<String>,
+    backup_pin: Option<String>,
 ) -> Result<(), String> {
-    auth.import_vault_data(&data, password)
+    auth.import_vault_data_with_pin(&data, password, backup_pin)
 }
 
 #[tauri::command]

@@ -54,6 +54,27 @@ export async function invokeCommand(cmd, args = {}, timeoutMs = 15000) {
   }
 }
 
+/**
+ * Subscribe to a Tauri backend event safely (no-op in non-Tauri browser test runs).
+ */
+export async function listenEvent(eventName, handler) {
+  if (typeof window === "undefined" || typeof handler !== "function") {
+    return () => {};
+  }
+  try {
+    if (window.__TAURI__?.event?.listen && typeof window.__TAURI__.event.listen === "function") {
+      return await window.__TAURI__.event.listen(eventName, handler);
+    }
+    const evApi = await import("@tauri-apps/api/event").catch(() => null);
+    if (evApi && typeof evApi.listen === "function") {
+      return await evApi.listen(eventName, handler);
+    }
+  } catch (_) {
+    // Non-Tauri browser context
+  }
+  return () => {};
+}
+
 let clipboardClearTimer = null;
 
 export async function copySecret(text, label = "Secret", autoClearSeconds = 30) {
