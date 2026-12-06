@@ -37,6 +37,9 @@ pub fn run() {
         let crypto = CryptoEngine::default();
         let auth_manager = Arc::new(AuthManager::new(storage, crypto));
         app.manage(auth_manager);
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+        }
         Ok(())
     });
 

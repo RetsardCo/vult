@@ -164,10 +164,10 @@ export function initSettingsScreen({
             </div>
           </div>
 
-          <div class="settings-row" data-tooltip="Start Vult minimized (or hidden to tray if tray icon is enabled)">
+          <div class="settings-row" data-tooltip="Launch in background without opening the window (hides to tray when System Tray Icon is enabled)">
             <div class="settings-row-label">
               <span class="settings-row-icon">➖</span>
-              <span>Start Minimized</span>
+              <span>Start Minimized (Background)</span>
             </div>
             <div class="settings-row-control">
               <label class="toggle-switch">
@@ -222,7 +222,7 @@ export function initSettingsScreen({
           <img src="assets/logo.png" alt="Vult Logo" class="about-logo-img">
         </div>
         <div class="about-title">Vult</div>
-        <div class="about-version">Version 1.1.0 • Local-First Vault</div>
+        <div class="about-version">Version 1.1.0a • Local-First Vault</div>
         <div class="about-author">Developed by Kurados</div>
         <div class="about-desc">
           Protected by AES-256-GCM authenticated encryption and Argon2id key derivation. No analytics, no cloud telemetry.

@@ -12,6 +12,7 @@
       {
         "label": "main",
         "title": "Vult",
+        "visible": false,
         "width": 400,
         "height": 620,
         "resizable": false,

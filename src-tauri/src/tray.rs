@@ -276,17 +276,22 @@ pub fn apply_tray_settings(app: &AppHandle, config: TrayConfig) -> Result<TraySt
 
 pub fn apply_startup_window_action(app: &AppHandle) {
     let Some(ctrl) = app.try_state::<Arc<TrayController>>() else {
+        show_and_focus_main_window(app);
         return;
     };
     let action = startup_window_action(ctrl.config(), ctrl.is_tray_active());
-    if let Some(window) = app.get_webview_window("main") {
-        match action {
-            StartupWindowAction::Show => {}
-            StartupWindowAction::MinimizeToTaskbar => {
+    match action {
+        StartupWindowAction::Show => {
+            show_and_focus_main_window(app);
+        }
+        StartupWindowAction::MinimizeToTaskbar => {
+            if let Some(window) = app.get_webview_window("main") {
                 let _ = window.minimize();
             }
-            StartupWindowAction::HideToTray => {
-                lock_and_notify_frontend(app);
+        }
+        StartupWindowAction::HideToTray => {
+            lock_and_notify_frontend(app);
+            if let Some(window) = app.get_webview_window("main") {
                 let _ = window.hide();
             }
         }
